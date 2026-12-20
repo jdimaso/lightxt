@@ -9,6 +9,27 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
         <description>Secure LighTxt application updates</description>
         <language>en</language>
         <item>
+            <title>3.1</title>
+            <pubDate>Sun, 20 Dec 2026 13:58:39 -0500</pubDate>
+            <link>https://github.com/jdimaso/lightxt</link>
+            <sparkle:version>19</sparkle:version>
+            <sparkle:shortVersionString>3.1</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <description sparkle:format="markdown"><![CDATA[# LighTxt 3.1
+
+Press **Command-Comma** to open the new Settings window.
+
+- **Choose from 16 themes.** Hover over a theme to preview JSON, SQL, Markdown or a table. Choose a light and a dark theme to follow macOS, or keep one theme all day. Adjust syntax colors, fonts, spacing and interface density.
+- **Set up the editor.** Wrap lines, highlight the current line and matching brackets, show whitespace, and choose how tabs and indentation work.
+- **Pick how files open.** Set a starting view for each format, open files read-only, remember your place or follow a growing log. Choose whether to reopen your last task at launch.
+- **Customize tables.** Freeze the first column in CSV and Parquet, fit widths to sample values, include headers when copying and choose which selection statistics appear.
+- **Personalize Find.** Start with selected text, highlight visible matches, remember search options or keep the last eight searches. Search history is off by default.
+
+Theme previews use built-in samples, so you can browse the gallery without reading more of a large file.
+]]></description>
+            <enclosure url="https://github.com/jdimaso/lightxt/releases/download/v3.1/LighTxt-3.1-macOS-universal.zip" length="40917470" type="application/octet-stream" sparkle:edSignature="9IbamenAmAwxWcUw5EO6DAWdBoNL4OpbMh2SKhJoxZPSijZ8rBvYpU9XsKR25c2PQpXihEg82VgAY4SQHqmfBg=="/>
+        </item>
+        <item>
             <title>3.0</title>
             <pubDate>Sat, 19 Dec 2026 22:42:26 -0500</pubDate>
             <link>https://github.com/jdimaso/lightxt</link>
@@ -263,6 +284,6 @@ This release also includes the large-file JSON, CSV, Markdown, navigation, and p
     </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: QzAO3ocJmmhfALPlN/822kXUi/C6bY5GCrre15qiX0kJYl/IV0RhGnrG4hN6PYmoAf4tE+Q1n0J215MGNFRvDg==
-length: 22375
+edSignature: Z2O3Ul5eMPopFvJzAuGDtaATpFUMuS2Lu3JkD2H5271Xd6QfNtefEgMiOccM/dM2Z1fZyMDGXRjtaLaQEenkCA==
+length: 24195
 -->
