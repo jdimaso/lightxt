@@ -62,6 +62,11 @@ final class LighTxtDocumentSession: VirtualTextEditorDelegate, CSVMutationEditor
     private(set) var searchMatchesWholeWords = false
     private(set) var isBulkEditing = false
     private(set) var isMutationSuspended = false
+    var isSavingToNewDestination = false {
+        didSet {
+            if oldValue != isSavingToNewDestination { callbacks.accessStateChanged?() }
+        }
+    }
 
     private var lineIndex: SparseUTF8LineIndex
     private var lineIndexCancellation = CancellationToken()
@@ -236,7 +241,7 @@ final class LighTxtDocumentSession: VirtualTextEditorDelegate, CSVMutationEditor
         let snapshot = try engine.snapshot()
         let sample = try snapshot.data(in: 0..<min(snapshot.byteCount, 64 << 10))
         let metadata = recovered.entry.metadata
-        let isUntitled = metadata.task?.values["untitled"] == "true"
+        let isUntitled = recovered.entry.requiresUntitledRecovery || metadata.task?.values["untitled"] == "true"
         let recoveredType = metadata.task?.fileType.flatMap(SyntaxFileType.init(rawValue:))
 
         // Recovery replay can change the leading bytes. Classify the immutable
@@ -384,14 +389,17 @@ final class LighTxtDocumentSession: VirtualTextEditorDelegate, CSVMutationEditor
     }
     var isReadOnly: Bool {
         syntaxFileType == .parquet
+            || isSavingToNewDestination
             || hasUnresolvedSourceEncoding
             || isSourceEncodingValidationPending
     }
     var readOnlyError: LighTxtSessionError {
+        if isSavingToNewDestination { return .saveInProgress }
         if isSourceEncodingValidationPending { return .textEncodingValidationInProgress }
         return hasUnresolvedSourceEncoding ? .unresolvedTextEncoding : .readOnlyDocument
     }
     var readOnlyNotice: String? {
+        if isSavingToNewDestination { return "Editing will resume when Save As finishes." }
         if isSourceEncodingValidationPending {
             return "Checking the complete file’s UTF-8 encoding before enabling edits…"
         }

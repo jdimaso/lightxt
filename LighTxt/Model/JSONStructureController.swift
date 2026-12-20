@@ -195,10 +195,6 @@ final class JSONStructureController {
         return requestID
     }
 
-    func cancelPageRequest(_ requestID: UUID) {
-        pageCancellations.removeValue(forKey: requestID)?.cancel()
-    }
-
     private func cancelBuildAndAdvanceGeneration() {
         generation &+= 1
         buildCancellation?.cancel()

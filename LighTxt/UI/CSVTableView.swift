@@ -166,7 +166,13 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     private var exportCancellation: CancellationToken?
     private var parquetExportOperation: CSVParquetExportOperation?
     private var generation: UInt64 = 0
-    private var pageDecodeGeneration: UInt64 = 0
+    private var pageDecodeGeneration: UInt64 = 0 {
+        didSet {
+            queuedProjectedRecords.removeAll(keepingCapacity: true)
+            pendingPages.removeAll(keepingCapacity: true)
+            ordinalPage = nil
+        }
+    }
     private var queryGeneration: UInt64 = 0
     private var summaryGeneration: UInt64 = 0
     private var mutationGeneration: UInt64 = 0
@@ -182,6 +188,8 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     /// whenever record zero changes.
     private var firstParsedRecord: CSVParsedRecord?
     private var pendingPages: Set<Int64> = []
+    private var queuedProjectedRecords: [Int64] = []
+    private var ordinalPage: (start: Int64, records: [Int64])?
     private var displayedRowMap: CSVRowMap?
     private var lastReportedError: String?
     private var pendingScrollTarget: (displayedRow: Int64, record: Int64, column: Int)?
@@ -276,7 +284,6 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         cachedRecords.removeAll(keepingCapacity: true)
         cacheOrder.removeAll(keepingCapacity: true)
         firstParsedRecord = nil
-        pendingPages.removeAll(keepingCapacity: true)
         lastReportedError = nil
         latestProgress = nil
         rowIndex = nil
@@ -352,7 +359,6 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         cachedRecords.removeAll(keepingCapacity: false)
         cacheOrder.removeAll(keepingCapacity: false)
         firstParsedRecord = nil
-        pendingPages.removeAll(keepingCapacity: true)
         tableView.reloadData()
         publishPosition()
         setBusy(false, text: "CSV table paused")
@@ -371,7 +377,6 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
 
         isResidentPresentationPurged = true
         pageDecodeGeneration &+= 1
-        pendingPages.removeAll(keepingCapacity: false)
         cachedRecords.removeAll(keepingCapacity: false)
         cacheOrder.removeAll(keepingCapacity: false)
         firstParsedRecord = nil
@@ -392,13 +397,25 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         let session = editorDelegate as? LighTxtDocumentSession
         return snapshot != nil
             && rowIndex != nil
+            && (columnCount > 0 || latestProgress?.totalRecordCount == 0)
             && !isResidentPresentationPurged
             && !isTableOperationInFlight
             && exportCancellation == nil
             && session?.isSourceTextValidated != false
     }
 
+    /// The unfiltered body count used to verify the in-memory import.
+    var completedDataRowCount: Int64? {
+        latestProgress?.totalRecordCount.map { max(0, $0 - (firstRowIsHeader ? 1 : 0)) }
+    }
+
     var isExporting: Bool { exportCancellation != nil }
+
+    // A transcoded snapshot points at scratch storage. The session tracks
+    // the user's file, including any new destination adopted after Save As.
+    private var originalSourceURL: URL? {
+        (editorDelegate as? LighTxtDocumentSession)?.originalSourceURL ?? snapshot?.originalFile?.url
+    }
 
     func refreshDocumentAccessState() {
         reloadVisibleEditableCells()
@@ -618,12 +635,7 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             && loadInMemoryButton.isEnabled
             && loadInMemoryButton.toolTip == Self.loadInMemoryHelpText
     }
-    func runtimeQARequestLoadInMemory() {
-        let names = (0..<columnCount).map { column in
-            tableColumn(forDataColumn: column)?.title ?? spreadsheetColumnName(column)
-        }
-        onLoadInMemoryRequest?(delimiter, firstRowIsHeader, names)
-    }
+    func runtimeQARequestLoadInMemory() { requestConfirmedMemoryLoad() }
 #endif
 
     func exportCurrentView() {
@@ -933,9 +945,9 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         analysisBar.connect(tableView)
         tableView.cellMode = true
         analysisBar.source = { [weak self] forPivot in
-            guard let self, let snapshot = self.snapshot, let index = self.rowIndex,
+            guard let self, !self.isEditingRegistered || self.commitPendingEdit(),
                   !self.isTableOperationInFlight, !self.isQueryLoadingOverlayVisible,
-                  !self.isEditingRegistered || self.commitPendingEdit() else {
+                  let snapshot = self.snapshot, let index = self.rowIndex else {
                 throw CSVAnalysisError("Finish the current table operation before analyzing cells.")
             }
             guard !forPivot || index.progress.isComplete else {
@@ -948,11 +960,25 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             let first: Int64 = self.firstRowIsHeader ? 1 : 0
             let filters = self.coreFilters(from: self.publishedFilters)
             let map = forPivot ? nil : self.displayedRowMap
-            return CSVAnalysisBar.Source(title: self.window?.title ?? "CSV", fields: fields,
-                rowCount: Int64(self.numberOfRows(in: self.tableView))) { columns, rows, visit in
-                try CSVAnalysisReader.read(snapshot: snapshot, index: index, firstRecord: first,
-                    filters: filters, rowMap: map, rows: rows, columns: columns, visit: visit)
+            func scan(ordered: Bool) -> CSVAnalysisScan {
+                { columns, rows, visit in
+                    try CSVAnalysisReader.read(snapshot: snapshot, index: index, firstRecord: first,
+                        filters: filters, rowMap: map, rows: rows, columns: columns,
+                        preserveRowOrder: ordered, visit: visit)
+                }
             }
+            var source = CSVAnalysisBar.Source(title: self.window?.title ?? "CSV", fields: fields,
+                rowCount: Int64(self.numberOfRows(in: self.tableView)), scan: scan(ordered: false))
+            source.orderedScan = scan(ordered: true)
+            source.canCopy = self.canExportCurrentView
+            source.originalURL = self.originalSourceURL
+            if self.firstRowIsHeader {
+                source.copyHeaders = { columns in
+                    try Self.exportColumnNames(snapshot: snapshot, index: index, columns: columns,
+                        checkWidth: false, cancellation: { Task.isCancelled })
+                }
+            }
+            return source
         }
     }
 
@@ -1295,7 +1321,7 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
            !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return value
         }
-        return spreadsheetColumnName(column)
+        return Self.spreadsheetColumnName(column)
     }
 
     private func suggestedWidth(_ column: Int, sample: [CSVParsedRecord]) -> CGFloat {
@@ -1541,8 +1567,19 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     }
 
     private func sourceRecord(forDisplayedRow displayedRow: Int64) throws -> Int64 {
-        if let displayedRowMap { return try displayedRowMap.record(at: displayedRow) }
-        return displayedRow + (firstRowIsHeader ? 1 : 0)
+        guard let displayedRowMap else { return displayedRow + (firstRowIsHeader ? 1 : 0) }
+        guard displayedRow >= 0, displayedRow < displayedRowMap.rowCount else {
+            throw CSVDataOperationError.rowMapOutOfBounds(displayedRow)
+        }
+        // NSTableView asks once per cell. Reuse one small page of disk-backed
+        // ordinals across adjacent rows and all their visible columns.
+        if let page = ordinalPage, page.records.indices.contains(Int(displayedRow - page.start)) {
+            return page.records[Int(displayedRow - page.start)]
+        }
+        let upper = displayedRow + min(256, displayedRowMap.rowCount - displayedRow)
+        let records = try displayedRowMap.records(in: displayedRow..<upper)
+        ordinalPage = (displayedRow, records)
+        return records[0]
     }
 
     private func sourceRecords(forDisplayedRows rows: IndexSet) throws -> [Int64] {
@@ -1570,19 +1607,30 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             touchCache(record)
             return cached
         }
-        guard let snapshot, let rowIndex, let indexingCancellation else { return nil }
-        let usesProjection = displayedRowMap != nil
-        let pageStart = usesProjection ? record : (record / Self.recordPageSize) * Self.recordPageSize
-        schedulePageDecode(
-            pageStart: pageStart,
-            pageRecordCount: usesProjection ? 1 : Int(Self.recordPageSize),
-            snapshot: snapshot,
-            rowIndex: rowIndex,
-            generation: generation,
-            pageGeneration: pageDecodeGeneration,
-            cancellation: indexingCancellation
-        )
+        if displayedRowMap != nil {
+            guard pendingPages.insert(record).inserted else { return nil }
+            queuedProjectedRecords.append(record)
+            // Coalesce a drawing pass without decoding unrequested neighbors
+            // of scattered source rows. Each batch stays within the row cache.
+            if queuedProjectedRecords.count == 1 {
+                DispatchQueue.main.async { [weak self] in self?.flushProjectedRows() }
+            } else if queuedProjectedRecords.count == Self.maximumCachedRows {
+                flushProjectedRows()
+            }
+        } else {
+            let start = (record / Self.recordPageSize) * Self.recordPageSize
+            if pendingPages.insert(start).inserted {
+                schedulePageDecode([start], projected: false)
+            }
+        }
         return nil
+    }
+
+    private func flushProjectedRows() {
+        guard !queuedProjectedRecords.isEmpty else { return }
+        let records = queuedProjectedRecords
+        queuedProjectedRecords.removeAll(keepingCapacity: true)
+        schedulePageDecode(records, projected: true)
     }
 
     private func reloadTablePreservingSelection() {
@@ -1596,25 +1644,22 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         }
     }
 
-    private func schedulePageDecode(
-        pageStart: Int64,
-        pageRecordCount: Int,
-        snapshot: DocumentSnapshot,
-        rowIndex: CSVRowIndex,
-        generation: UInt64,
-        pageGeneration: UInt64,
-        cancellation: CancellationToken
-    ) {
-        guard !isResidentPresentationPurged else { return }
-        guard pendingPages.insert(pageStart).inserted else { return }
+    private func schedulePageDecode(_ records: [Int64], projected: Bool) {
+        guard !isResidentPresentationPurged, let snapshot, let rowIndex,
+              let cancellation = indexingCancellation else {
+            pendingPages.subtract(records)
+            return
+        }
+        let generation = self.generation
+        let pageGeneration = pageDecodeGeneration
         let limits = Self.presentationParseLimits
+        let count = Int(Self.recordPageSize)
         Self.pageDecodingQueue.async { [weak self] in
             do {
-                let locations = try rowIndex.recordLocations(
-                    startingAt: pageStart,
-                    limit: pageRecordCount,
-                    cancellation: { cancellation.isCancelled }
-                )
+                let cancelled: CSVRowIndex.CancellationCheck = { cancellation.isCancelled }
+                let locations = try projected
+                    ? rowIndex.recordLocations(forRecords: records, cancellation: cancelled)
+                    : rowIndex.recordLocations(startingAt: records[0], limit: count, cancellation: cancelled)
                 var parsedPage: [(Int64, CSVParsedRecord)] = []
                 parsedPage.reserveCapacity(locations.count)
                 for location in locations {
@@ -1633,7 +1678,7 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
                     guard let self else { return }
                     guard self.generation == generation,
                           self.pageDecodeGeneration == pageGeneration else { return }
-                    self.pendingPages.remove(pageStart)
+                    self.pendingPages.subtract(records)
                     for (row, parsed) in parsedPage { self.storeCached(parsed, for: row) }
                     self.reloadVisibleRows(
                         containingSourceRecords: Set(parsedPage.map(\.0))
@@ -1648,7 +1693,7 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
                     guard let self else { return }
                     guard self.generation == generation,
                           self.pageDecodeGeneration == pageGeneration else { return }
-                    self.pendingPages.remove(pageStart)
+                    self.pendingPages.subtract(records)
                     self.reportOnce(error)
                 }
             }
@@ -1698,7 +1743,8 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             let replacementBytes: Data
             if let existing = field.byteRange {
                 editRange = existing
-                replacementBytes = replacement
+                replacementBytes = replacement.isEmpty && field.originalFieldCount == 1
+                    && existing.upperBound == snapshot?.byteCount ? Data([0x22, 0x22]) : replacement
             } else {
                 guard let location = try rowIndex.recordLocation(forRecord: field.record) else {
                     throw CSVRowIndex.IndexError.inconsistentCheckpointData
@@ -1806,7 +1852,7 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         cachedRecords.removeAll(keepingCapacity: true)
         cacheOrder.removeAll(keepingCapacity: true)
         if editedRecord == 0 { firstParsedRecord = nil }
-        pendingPages.removeAll(keepingCapacity: true)
+        pageDecodeGeneration &+= 1
         lastReportedError = nil
 
         let rows = index.progress.totalRecordCount ?? index.progress.knownRecordCount
@@ -1825,18 +1871,10 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         }
         tableView.reloadData()
         publishPosition()
-        let pageStart = (editedRecord / Self.recordPageSize) * Self.recordPageSize
-        schedulePageDecode(
-            pageStart: pageStart,
-            pageRecordCount: Int(Self.recordPageSize),
-            snapshot: snapshot,
-            rowIndex: index,
-            generation: currentGeneration,
-            pageGeneration: pageDecodeGeneration,
-            cancellation: cancellation
-        )
+        _ = recordForDisplay(editedRecord)
         restorePendingScrollIfPossible()
         if needsProjectionRefresh {
+            isTableOperationInFlight = true
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.generation == currentGeneration else { return }
                 self.requestApplyQuery()
@@ -1858,18 +1896,6 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             return
         }
 
-        let columnNames = (0..<columnCount).map { column in
-            tableColumn(forDataColumn: column)?.title ?? spreadsheetColumnName(column)
-        }
-        let request = { [weak self] in
-            guard let self else { return }
-            self.onLoadInMemoryRequest?(
-                self.delimiter,
-                self.firstRowIsHeader,
-                columnNames
-            )
-        }
-
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "Load CSV in Memory?"
@@ -1878,12 +1904,44 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         alert.addButton(withTitle: "Load in Memory")
         alert.addButton(withTitle: "Cancel")
         if let window {
-            alert.beginSheetModal(for: window) { response in
+            alert.beginSheetModal(for: window) { [weak self] response in
                 guard response == .alertFirstButtonReturn else { return }
-                request()
+                self?.requestConfirmedMemoryLoad()
             }
         } else if alert.runModal() == .alertFirstButtonReturn {
-            request()
+            requestConfirmedMemoryLoad()
+        }
+    }
+
+    private func requestConfirmedMemoryLoad() {
+        guard let snapshot, let rowIndex, let cancellation = indexingCancellation,
+              latestProgress?.isComplete == true, !isTableOperationInFlight, columnCount > 0 else { return }
+        let columns = Array(0..<columnCount)
+        guard firstRowIsHeader else {
+            onLoadInMemoryRequest?(delimiter, false, columns.map(Self.spreadsheetColumnName))
+            return
+        }
+        // Resident queries bind fields in source order. Grid titles can be
+        // shortened previews or generated substitutes for blank headers.
+        Self.pageDecodingQueue.async { [weak self] in
+            let result = Result {
+                try Self.exportColumnNames(
+                    snapshot: snapshot, index: rowIndex, columns: columns,
+                    checkWidth: true, cancellation: { cancellation.isCancelled }
+                )
+            }
+            DispatchQueue.main.async {
+                guard let self, !cancellation.isCancelled, self.firstRowIsHeader,
+                      !self.isTableOperationInFlight, self.columnCount == columns.count else { return }
+                switch result {
+                case .success(let names):
+                    self.onLoadInMemoryRequest?(self.delimiter, true, names)
+                case .failure(let width as CSVExportWidthError):
+                    self.report(CSVTableViewOperationError.headerTooWide(width.actual, width.visible))
+                case .failure(let error):
+                    self.report(error)
+                }
+            }
         }
     }
 
@@ -2068,7 +2126,7 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         inspector.onClose = { [weak self] in self?.inspectorCancellation?.cancel() }
         inspector.show(
             value: field.value,
-            columnTitle: tableColumn(forDataColumn: column)?.title ?? spreadsheetColumnName(column),
+            columnTitle: tableColumn(forDataColumn: column)?.title ?? Self.spreadsheetColumnName(column),
             sourceRowNumber: record + 1,
             isTruncated: field.wasTruncated,
             parentWindow: window
@@ -2299,7 +2357,7 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         guard guardDatasetMutationAvailable() else { return }
         guard columnCount > 0 else { return }
         let column = representedColumn(sender)
-        let title = tableColumn(forDataColumn: column)?.title ?? spreadsheetColumnName(column)
+        let title = tableColumn(forDataColumn: column)?.title ?? Self.spreadsheetColumnName(column)
         confirmDestructiveChange(
             title: "Delete column \u{201c}\(title)\u{201d}?",
             information: "This removes the column from every row. The change is applied transactionally and can be undone.",
@@ -2475,7 +2533,7 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         var x: CGFloat = 0
         for column in activeFilters.keys.sorted() {
             guard let draft = activeFilters[column] else { continue }
-            let title = tableColumn(forDataColumn: column)?.title ?? spreadsheetColumnName(column)
+            let title = tableColumn(forDataColumn: column)?.title ?? Self.spreadsheetColumnName(column)
             let chip = CSVFilterChipView(
                 sourceColumn: column,
                 title: title,
@@ -2558,7 +2616,7 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         guard guardDatasetOperationAvailable() else { return }
         guard columnCount > 0 else { return }
         let column = representedColumn(sender)
-        let title = tableColumn(forDataColumn: column)?.title ?? spreadsheetColumnName(column)
+        let title = tableColumn(forDataColumn: column)?.title ?? Self.spreadsheetColumnName(column)
         let controller = CSVColumnSummaryPopoverViewController(columnTitle: title)
         presentPopover(controller, forDataColumn: column)
         requestColumnSummary(
@@ -2662,7 +2720,6 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             invalidateSearchNavigation()
             oldMap?.close()
             pageDecodeGeneration &+= 1
-            pendingPages.removeAll(keepingCapacity: true)
             isTableOperationInFlight = false
             publishedFilters = activeFilters
             publishedSort = activeSort
@@ -2756,7 +2813,6 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
                     self.invalidateSearchNavigation()
                     oldMap?.close()
                     self.pageDecodeGeneration &+= 1
-                    self.pendingPages.removeAll(keepingCapacity: true)
                     self.queryCancellation = nil
                     self.isTableOperationInFlight = false
                     self.publishedFilters = self.activeFilters
@@ -2777,13 +2833,7 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
                     guard let self,
                           self.queryGeneration == currentQueryGeneration,
                           !cancellation.isCancelled else { return }
-                    self.cancelQueryAndCloseRowMap()
-                    self.activeFilters.removeAll(keepingCapacity: true)
-                    self.activeSort = nil
-                    self.isSettingSortDescriptors = true
-                    self.tableView.sortDescriptors = []
-                    self.isSettingSortDescriptors = false
-                    self.updateFilterChrome()
+                    self.resetViewQuery()
                     self.tableView.deselectAll(nil)
                     self.tableView.reloadData()
                     self.publishPosition()
@@ -2871,7 +2921,6 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         displayedRowMap = nil
         invalidateSearchNavigation()
         pageDecodeGeneration &+= 1
-        pendingPages.removeAll(keepingCapacity: true)
         isTableOperationInFlight = false
         hideQueryLoadingOverlay()
     }
@@ -2960,7 +3009,7 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
                             if let range = pendingRange {
                                 edits.append(ByteEdit(byteRange: range, replacement: Data()))
                             }
-                            pendingRange = location.completeRange
+                            pendingRange = try CSVRowMutationPlanner.deletionRange(for: location, snapshot: snapshot)
                         }
                         nextRecord = location.record + 1
                     }
@@ -3187,18 +3236,11 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         // the projection before handing the rewrite to the session so its
         // controller-owned reload can never apply an old filter or sort to a
         // newly shifted column.
-        cancelQueryAndCloseRowMap()
+        resetViewQuery()
         cancelUniqueValueRequest()
-        cancelColumnSummaryRequest()
         presentedPopover?.close()
         presentedPopover = nil
         presentedPopoverAnchor = nil
-        activeFilters.removeAll(keepingCapacity: true)
-        activeSort = nil
-        isSettingSortDescriptors = true
-        tableView.sortDescriptors = []
-        isSettingSortDescriptors = false
-        updateFilterChrome()
         tableView.deselectAll(nil)
         tableView.reloadData()
         publishPosition()
@@ -3654,14 +3696,15 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
 
     var qaSelectedDisplayedRow: Int { tableView.selectedRow }
 
-    func qaExportCurrentView(to url: URL, format: TabularExportFormat) {
+    func qaExportCurrentView(to url: URL, format: TabularExportFormat, visibleOnly: Bool = false) {
         beginExport(
             to: url,
             request: TabularExportRequest(
                 format: format,
                 scope: .currentView,
                 includesHeaders: true
-            )
+            ),
+            visibleOnly: visibleOnly
         )
     }
 
@@ -3779,16 +3822,10 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     var qaLoadInMemoryButtonTitle: String { loadInMemoryButton.title }
     var qaLoadInMemoryHelpText: String { loadInMemoryButton.toolTip ?? "" }
     var qaLoadInMemoryIsEnabled: Bool { loadInMemoryButton.isEnabled }
-    func qaRequestLoadInMemory() {
-        let names = (0..<columnCount).map { column in
-            tableColumn(forDataColumn: column)?.title ?? spreadsheetColumnName(column)
-        }
-        onLoadInMemoryRequest?(delimiter, firstRowIsHeader, names)
-    }
+    func qaRequestLoadInMemory() { requestConfirmedMemoryLoad() }
     func qaResetRecordCache() {
         cachedRecords.removeAll(keepingCapacity: true)
         cacheOrder.removeAll(keepingCapacity: true)
-        pendingPages.removeAll(keepingCapacity: true)
         pageDecodeGeneration &+= 1
         tableView.reloadData()
         publishPosition()
@@ -3943,11 +3980,34 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         )
     }
 
-    private func beginExport(to url: URL, request: TabularExportRequest) {
-        guard let snapshot, let rowIndex, !isTableOperationInFlight else {
-            NSSound.beep()
-            return
+    private nonisolated static func exportColumnNames(
+        snapshot: DocumentSnapshot,
+        index: CSVRowIndex,
+        columns: [Int],
+        checkWidth: Bool,
+        cancellation: @escaping CSVRowIndex.CancellationCheck
+    ) throws -> [String] {
+        guard let header = try index.recordLocation(forRecord: 0, cancellation: cancellation) else {
+            throw CSVRowIndex.IndexError.inconsistentCheckpointData
         }
+        let selected = try CSVRecordParser.selectedFields(
+            snapshot: snapshot, location: header, columns: Set(columns), delimiter: index.delimiter,
+            maximumValueBytesPerField: 4 << 20, maximumRetainedValueBytes: 16 << 20,
+            cancellation: cancellation
+        )
+        if checkWidth && selected.fieldCount > columns.count {
+            throw CSVExportWidthError(record: 0, actual: selected.fieldCount, visible: columns.count)
+        }
+        return try columns.map { column in
+            guard let field = selected.fields[column] else { return spreadsheetColumnName(column) }
+            if field.wasTruncated {
+                throw CSVDataOperationError.queryValueTooLarge(record: 0, column: column, limit: 4 << 20)
+            }
+            return field.value
+        }
+    }
+
+    private func beginExport(to url: URL, request: TabularExportRequest, visibleOnly: Bool = false) {
         let expectedDestination: FileFingerprint?
         do {
             // Freeze the destination at save-panel acceptance. Capturing this
@@ -3965,13 +4025,19 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             return
         }
 
-        // Export scope is row-based in the shared accessory. Always preserve
-        // the complete presented schema, matching Parquet table export.
-        let columns = Array(0..<columnCount)
-        let columnSet = Set(columns)
-        let columnNames = columns.map { column in
-            tableColumn(forDataColumn: column)?.title ?? spreadsheetColumnName(column)
+        streamExport(to: url, request: request, expectedDestination: expectedDestination, visibleOnly: visibleOnly)
+    }
+
+    private func streamExport(to url: URL, request: TabularExportRequest,
+                              expectedDestination: FileFingerprint?, visibleOnly: Bool) {
+        guard let snapshot, let rowIndex, !isTableOperationInFlight else {
+            NSSound.beep()
+            return
         }
+        let columns = tableView.tableColumns.compactMap { dataColumn(for: $0) }
+        let columnSet = Set(columns)
+        let currentGeneration = generation
+        let currentQuery = queryGeneration
         let selectedDisplayedRows = request.scope == .selectedRows
             ? tableView.selectedRowIndexes
             : nil
@@ -3985,8 +4051,9 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         let totalRows: Int64? = selectedDisplayedRows.map { Int64($0.count) }
             ?? displayedMap?.rowCount
             ?? latestProgress?.totalRecordCount.map { max(0, $0 - firstRecord) }
-        let headers = request.includesHeaders ? columnNames : nil
+        let includeHeaders = request.includesHeaders
         let format = request.format
+        let originalURL = originalSourceURL
         let cancellation = CancellationToken()
         exportCancellation = cancellation
         isTableOperationInFlight = true
@@ -4000,6 +4067,16 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             }
             let result: Result<Int64, Error>
             do {
+                try TabularExportSink.validateDestination(url, expected: expectedDestination, originalURL: originalURL)
+                let columnNames: [String]
+                if firstRecord == 1 && (includeHeaders || format == .parquet) {
+                    columnNames = try Self.exportColumnNames(
+                        snapshot: snapshot, index: rowIndex, columns: columns,
+                        checkWidth: !visibleOnly, cancellation: { cancellation.isCancelled }
+                    )
+                } else {
+                    columnNames = columns.map(Self.spreadsheetColumnName)
+                }
                 let textSink: TabularExportSink?
                 let parquetOperation: CSVParquetExportOperation?
                 if format == .parquet {
@@ -4022,7 +4099,7 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
                     textSink = try TabularExportSink(
                         targetURL: url,
                         format: format,
-                        headers: headers,
+                        headers: includeHeaders ? columnNames : nil,
                         expectedDestination: expectedDestination
                     )
                     parquetOperation = nil
@@ -4063,6 +4140,9 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
                         maximumRetainedValueBytes: 16 << 20,
                         cancellation: { cancellation.isCancelled }
                     )
+                    if !visibleOnly && selected.fieldCount > columns.count {
+                        throw CSVExportWidthError(record: location.record, actual: selected.fieldCount, visible: columns.count)
+                    }
                     for column in columns where selected.fields[column]?.wasTruncated == true {
                         throw NSError(
                             domain: "app.lightxt.table-export",
@@ -4145,7 +4225,7 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
                         }
                         _ = try parquetOperation.finish()
                     } else if let textSink {
-                        try textSink.finish()
+                        try textSink.finish(isCancelled: { cancellation.isCancelled })
                     }
                     reportProgress(force: true)
                     result = .success(completed)
@@ -4172,6 +4252,25 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
                 case .failure(let error as CSVRowIndex.IndexError) where error == .cancelled:
                     self.restoreTableStatus()
                     self.onStatusChange?("Export cancelled", false)
+                case .failure(let error as CSVExportWidthError):
+                    guard let window = self.window else {
+                        self.report(error)
+                        self.reloadVisibleEditableCells()
+                        return
+                    }
+                    self.restoreTableStatus()
+                    let alert = NSAlert()
+                    alert.messageText = "Some CSV columns are outside the table"
+                    alert.informativeText = error.localizedDescription
+                    alert.addButton(withTitle: "Cancel")
+                    alert.addButton(withTitle: "Export Visible Columns Only")
+                    alert.beginSheetModal(for: window) { [weak self] response in
+                        guard response == .alertSecondButtonReturn, let self,
+                              self.generation == currentGeneration, self.queryGeneration == currentQuery else { return }
+                        // Retain the destination accepted by the original save panel.
+                        self.streamExport(to: url, request: request, expectedDestination: expectedDestination,
+                                          visibleOnly: true)
+                    }
                 case .failure(let error):
                     self.report(error)
                 }
@@ -4228,7 +4327,7 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         self.pendingScrollTarget = nil
     }
 
-    private func spreadsheetColumnName(_ zeroBasedColumn: Int) -> String {
+    private nonisolated static func spreadsheetColumnName(_ zeroBasedColumn: Int) -> String {
         var value = zeroBasedColumn + 1
         var output = ""
         while value > 0 {
@@ -4332,7 +4431,6 @@ final class CSVFilterPopoverViewController: NSViewController,
     private var remoteUniqueValuePageRequest: (() -> Void)?
     private var pendingRemoteSearch: DispatchWorkItem?
     private var valuesBoundsObserver: NSObjectProtocol?
-    private var remoteUniqueValueCount: Int64?
     private var remoteUniqueValuesHaveMore = false
     private var isRequestingRemoteValues = false
     private var remoteMatchingUniqueValues: [String] = []
@@ -4477,7 +4575,6 @@ final class CSVFilterPopoverViewController: NSViewController,
         valuesTable.isEnabled = false
         valuesStatus.toolTip = nil
         if replacing {
-            remoteUniqueValueCount = nil
             remoteUniqueValuesHaveMore = false
             remoteMatchingUniqueValues.removeAll(keepingCapacity: true)
         }
@@ -4497,7 +4594,6 @@ final class CSVFilterPopoverViewController: NSViewController,
         isRequestingRemoteValues = false
         valuesTable.isEnabled = true
         valuesStatus.toolTip = nil
-        remoteUniqueValueCount = max(0, totalValueCount)
         remoteUniqueValuesHaveMore = hasMore
         remoteMatchingUniqueValues = Self.stablyAppendingUniqueValues(
             replacing ? [] : remoteMatchingUniqueValues,
@@ -4696,7 +4792,6 @@ final class CSVFilterPopoverViewController: NSViewController,
     var qaUniqueValues: [String] { allUniqueValues }
     var qaUniqueValuesStatus: String { valuesStatus.stringValue }
     var qaUniqueValuesToolTip: String? { valuesStatus.toolTip }
-    var qaRemoteUniqueValueCount: Int64? { remoteUniqueValueCount }
 
     func qaPrepareCaptureBackground() {
         view.wantsLayer = true
@@ -5741,13 +5836,26 @@ final class CSVFilterChipView: NSView {
 #endif
 }
 
+private nonisolated struct CSVExportWidthError: LocalizedError {
+    let record: Int64
+    let actual: Int
+    let visible: Int
+
+    var errorDescription: String? {
+        "Record \(record + 1) has \(actual) fields. The table shows \(visible) columns. No file was written. Exporting only visible columns will omit the extra fields."
+    }
+}
+
 private enum CSVTableViewOperationError: LocalizedError {
     case mutationUnavailable
+    case headerTooWide(Int, Int)
 
     var errorDescription: String? {
         switch self {
         case .mutationUnavailable:
             "CSV row and column editing is unavailable for this document."
+        case .headerTooWide(let actual, let visible):
+            "The header has \(actual) fields. Loading this table in memory supports up to \(visible) columns."
         }
     }
 }

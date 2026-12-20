@@ -19,6 +19,85 @@ nonisolated struct CSVAnalysisError: LocalizedError {
     var errorDescription: String? { message }
 }
 
+/// Copy full, quoted fields from the selected projection. The visitor is serial,
+/// so a file export can use the normal streaming writer without buffering rows.
+nonisolated struct TabularSelection: Sendable {
+    /// Capture the destination accepted in the save panel before queuing the export.
+    struct Destination: Sendable {
+        let url: URL
+        let expected: FileFingerprint?
+
+        init(_ url: URL) throws {
+            self.url = url
+            let access = url.startAccessingSecurityScopedResource()
+            defer { if access { url.stopAccessingSecurityScopedResource() } }
+            expected = try TabularExportSink.expectedDestination(at: url)
+        }
+    }
+
+    let columns: [Int]
+    let rows: IndexSet
+    let headers: (@Sendable ([Int]) throws -> [String])?
+    let scan: CSVAnalysisScan
+
+    @concurrent func write(to destination: Destination? = nil, originalURL: URL? = nil,
+                           clipboardLimit: Int = 16 << 20) async throws -> String {
+        guard !columns.isEmpty, !rows.isEmpty else { throw CSVAnalysisError("Select cells to copy.") }
+        final class Output: @unchecked Sendable {
+            var data = Data()
+            var count = 0
+            let file: TabularExportSink?
+            init(file: TabularExportSink?) { self.file = file }
+
+            func append(_ fields: [String?], limit: Int) throws {
+                if let file {
+                    try file.append(row: fields)
+                } else {
+                    for (index, field) in fields.enumerated() {
+                        let value = field ?? ""
+                        if index > 0 { data.append(9) }
+                        else if count > 0 { data.append(10) }
+                        guard value.utf8.count <= limit - data.count else { throw Self.tooLarge }
+                        try TabularExportSink.writeDelimitedField(value, delimiter: 9, write: { bytes in
+                            guard bytes.count <= limit - data.count else { throw Self.tooLarge }
+                            data.append(bytes)
+                        }, writeByte: { byte in
+                            guard data.count < limit else { throw Self.tooLarge }
+                            data.append(byte)
+                        })
+                    }
+                }
+                count += 1
+            }
+
+            static let tooLarge = CSVAnalysisError("Selection too large to copy. Choose Copy → Save Selection as TSV…")
+        }
+        let access = destination?.url.startAccessingSecurityScopedResource() == true
+        defer { if access { destination?.url.stopAccessingSecurityScopedResource() } }
+        let file = try destination.map { target in
+            try TabularExportSink.validateDestination(target.url, expected: target.expected, originalURL: originalURL)
+            return try TabularExportSink(targetURL: target.url, format: .tsv, headers: nil, expectedDestination: target.expected)
+        }
+        let output = Output(file: file)
+        if let headers {
+            let names = try headers(columns)
+            guard names.count == columns.count else { throw CSVAnalysisError("Selected headers changed. Select the cells again.") }
+            try output.append(names, limit: clipboardLimit)
+        }
+        try await scan(columns, rows) { fields in
+            try Task.checkCancellation()
+            guard fields.count == columns.count else { throw CSVAnalysisError("Selected columns changed. Select the cells again.") }
+            try output.append(fields, limit: clipboardLimit)
+        }
+        try Task.checkCancellation()
+        guard output.count == rows.count + (headers == nil ? 0 : 1) else {
+            throw CSVAnalysisError("Selected rows changed. Select the cells again.")
+        }
+        try file?.finish(isCancelled: { Task.isCancelled })
+        return String(decoding: output.data, as: UTF8.self)
+    }
+}
+
 private nonisolated struct NumericSummary {
     var count: Int64 = 0
     var sum = 0.0
@@ -119,7 +198,7 @@ nonisolated struct CSVCellStatistics: Sendable {
     var maximum: Double?
 
     @concurrent static func calculate(columns: [Int], rows: IndexSet, scan: CSVAnalysisScan,
-                          medianMemoryLimit: Int = 65_536) async throws -> Self {
+                          medianMemoryLimit: Int = 65_536, numericColumns: Set<Int>? = nil) async throws -> Self {
         // Each scan owns one serial accumulator, including when the producer uses a worker queue.
         final class Accumulator: @unchecked Sendable {
             var result = CSVCellStatistics()
@@ -130,9 +209,11 @@ nonisolated struct CSVCellStatistics: Sendable {
         let state = Accumulator(medianMemoryLimit)
         try await scan(columns, rows) { values in
             try Task.checkCancellation()
-            for value in values {
+            for (offset, value) in values.enumerated() {
                 state.result.cells += 1
                 if let value, !value.isEmpty { state.result.filled += 1 }
+                // CSV is untyped. In Parquet a numeric-looking VARCHAR is still text.
+                if let numericColumns, !numericColumns.contains(columns[offset]) { continue }
                 if let n = CSVNumericValue.parse(value) { state.numbers.add(n); try state.median.add(n) }
             }
         }
@@ -173,8 +254,12 @@ nonisolated enum PivotDisplay: String, CaseIterable, Sendable {
 nonisolated struct PivotRow: Sendable, Identifiable {
     let dimensions: [String]
     let values: [Double?]
+    /// Preserve exact native integer/decimal aggregates in the table. Charts use Double.
+    var displayValues: [String?]? = nil
     var id: [String] { dimensions }
 }
+
+typealias NativePivotQuery = @Sendable ([Int], [PivotMetric]) async throws -> CSVPivotResult
 
 nonisolated struct CSVPivotResult: Sendable {
     let recordCount: Int64

@@ -186,6 +186,7 @@ enum SyntaxByteUtilities {
 struct SyntaxSpanCollector {
     let baseOffset: Int
     let maximumCount: Int
+    var firstHighlightedByte = 0
     private(set) var spans: [SyntaxSpan] = []
     private(set) var wasTruncated = false
 
@@ -196,7 +197,7 @@ struct SyntaxSpanCollector {
     }
 
     mutating func append(_ start: Int, _ end: Int, _ kind: SyntaxSemanticKind) {
-        guard end > start else { return }
+        guard end > start, end > firstHighlightedByte else { return }
         guard spans.count < maximumCount else {
             wasTruncated = true
             return

@@ -128,6 +128,40 @@ nonisolated enum StreamingFileWriter {
         }
     }
 
+    /// Both streamed saves and APFS clones replace the destination inode.
+    /// Keep its access policy, but give the new contents a fresh modification date.
+    private static func applyReplacementMetadata(
+        from path: String,
+        expected: FileFingerprint,
+        to descriptor: Int32
+    ) throws {
+        let existing = Darwin.open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+        guard existing >= 0 else {
+            let code = errno
+            if code == ENOENT || code == ELOOP { throw LighTxtCoreError.fileChangedExternally(path: path) }
+            throw LighTxtCoreError.io(operation: "read save permissions", path: path, code: code)
+        }
+        defer { Darwin.close(existing) }
+        var status = stat()
+        guard fstat(existing, &status) == 0, FileFingerprint(status) == expected else {
+            throw LighTxtCoreError.fileChangedExternally(path: path)
+        }
+
+        // Extended attributes are best effort. Never publish a replacement if
+        // the destination's mode and ACL could not be applied.
+        _ = fcopyfile(existing, descriptor, nil, copyfile_flags_t(COPYFILE_XATTR))
+        guard fcopyfile(existing, descriptor, nil, copyfile_flags_t(COPYFILE_SECURITY)) == 0 else {
+            throw LighTxtCoreError.io(operation: "preserve save permissions", path: path, code: errno)
+        }
+        let times = [
+            timespec(tv_sec: 0, tv_nsec: Int(UTIME_OMIT)),
+            timespec(tv_sec: 0, tv_nsec: Int(UTIME_NOW)),
+        ]
+        guard futimens(descriptor, times) == 0 else {
+            throw LighTxtCoreError.io(operation: "update modification date", path: path, code: errno)
+        }
+    }
+
     static func write(
         snapshot: DocumentSnapshot,
         to targetURL: URL,
@@ -142,8 +176,7 @@ nonisolated enum StreamingFileWriter {
         guard try FileFingerprint.atPath(targetPath) == expectedDestination else {
             throw LighTxtCoreError.fileChangedExternally(path: targetPath)
         }
-        var targetStatus = stat()
-        let targetExists = lstat(targetPath, &targetStatus) == 0
+        let targetExists = expectedDestination != nil
         let stagingArea = try makeStagingArea(
             appropriateFor: targetURL,
             targetExists: targetExists
@@ -155,14 +188,10 @@ nonisolated enum StreamingFileWriter {
             try? FileManager.default.removeItem(at: stagingArea.directoryURL)
         }
 
-        let targetMode: mode_t = targetExists
-            ? mode_t(targetStatus.st_mode & 0o7777)
-            : mode_t(0o666)
-
         var descriptor = Darwin.open(
             temporaryPath,
             O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
-            targetMode
+            targetExists ? 0o600 : 0o666
         )
         guard descriptor >= 0 else {
             throw LighTxtCoreError.io(
@@ -180,14 +209,6 @@ nonisolated enum StreamingFileWriter {
             if shouldRemoveTemporaryFile {
                 unlink(temporaryPath)
             }
-        }
-
-        if targetExists, fchmod(descriptor, targetMode) != 0 {
-            throw LighTxtCoreError.io(
-                operation: "preserve permissions for",
-                path: targetPath,
-                code: errno
-            )
         }
 
         var bytesWritten: Int64 = 0
@@ -243,19 +264,8 @@ nonisolated enum StreamingFileWriter {
         if cancellation?.isCancelled == true {
             throw CancellationError()
         }
-        if targetExists {
-            let sourceDescriptor = Darwin.open(targetPath, O_RDONLY | O_CLOEXEC)
-            if sourceDescriptor >= 0 {
-                // Best effort: retain ACLs, extended attributes, flags, and the
-                // rest of the destination's metadata on the replacement inode.
-                _ = fcopyfile(
-                    sourceDescriptor,
-                    descriptor,
-                    nil,
-                    copyfile_flags_t(COPYFILE_METADATA)
-                )
-                Darwin.close(sourceDescriptor)
-            }
+        if let expectedDestination {
+            try applyReplacementMetadata(from: targetPath, expected: expectedDestination, to: descriptor)
         }
         if durable, fsync(descriptor) != 0 {
             throw LighTxtCoreError.io(
@@ -362,6 +372,18 @@ nonisolated enum StreamingFileWriter {
                     path: sourceURL.path,
                     code: errno
                 )
+            }
+        }
+
+        if let expectedDestination {
+            let descriptor = Darwin.open(temporaryPath, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+            guard descriptor >= 0 else {
+                throw LighTxtCoreError.io(operation: "open cloned save", path: temporaryPath, code: errno)
+            }
+            defer { Darwin.close(descriptor) }
+            try applyReplacementMetadata(from: targetPath, expected: expectedDestination, to: descriptor)
+            if durable, fsync(descriptor) != 0 {
+                throw LighTxtCoreError.io(operation: "synchronize", path: temporaryPath, code: errno)
             }
         }
 

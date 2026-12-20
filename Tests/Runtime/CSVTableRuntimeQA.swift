@@ -32,6 +32,7 @@ enum DelimitedTextDelimiter: UInt8, CaseIterable {
 protocol LighTxtDocumentSession: AnyObject {
     var isReadOnly: Bool { get }
     var isSourceTextValidated: Bool { get }
+    var originalSourceURL: URL? { get }
     func setDelimitedTextDelimiter(_ delimiter: DelimitedTextDelimiter)
 }
 
@@ -112,6 +113,7 @@ struct CSVTableRuntimeQA {
             requestedMemoryConfiguration = (delimiter, firstRowIsHeader, names)
         }
         fixtureView.qaRequestLoadInMemory()
+        try wait(until: { requestedMemoryConfiguration != nil }, timeout: 5, failure: "Missing CSV import request")
         guard requestedMemoryConfiguration?.0 == .comma,
               requestedMemoryConfiguration?.1 == true,
               requestedMemoryConfiguration?.2.count == 4 else {
@@ -120,6 +122,7 @@ struct CSVTableRuntimeQA {
         fixtureView.layoutSubtreeIfNeeded()
         fixtureTable.headerView?.layoutSubtreeIfNeeded()
         try assertComfortScrollers(fixtureScrollView, label: "CSV table")
+        try checkExportAndProjectionIntegrity(in: outputDirectory)
         try checkCellAnalysis(in: outputDirectory)
         fixtureWindow.makeKeyAndOrderFront(nil)
 
@@ -1743,6 +1746,172 @@ struct CSVTableRuntimeQA {
         try png.write(to: url, options: .atomic)
     }
 
+    private static func checkAsync(_ work: @escaping @MainActor () async throws -> Void) throws {
+        var result: Result<Void, Error>?
+        Task {
+            do { try await work(); result = .success(()) }
+            catch { result = .failure(error) }
+        }
+        try wait(until: { result != nil }, timeout: 15, failure: "Table operation timed out")
+        try result?.get()
+    }
+
+    private static func checkExportAndProjectionIntegrity(in directory: URL) throws {
+        let view = CSVTableView(frame: NSRect(x: 0, y: 0, width: 800, height: 360))
+        let url = directory.appendingPathComponent("integrity.csv")
+        var ready = false
+        view.onStatusChange = { _, busy in ready = !busy }
+        func load(_ text: String, header: Bool = true) throws -> QACSVDelegate {
+            try text.write(to: url, atomically: true, encoding: .utf8)
+            let delegate = try QACSVDelegate(url: url)
+            delegate.onDocumentChange = { [weak view] in view?.reloadDocument() }
+            ready = false
+            view.editorDelegate = delegate
+            try wait(until: { ready }, timeout: 5, failure: "Integrity fixture did not index")
+            view.qaSetFirstRowIsHeader(header)
+            return delegate
+        }
+        func export(_ format: TabularExportFormat, visibleOnly: Bool = false, existing: Bool = false) throws -> URL {
+            let destination = directory.appendingPathComponent("integrity-\(UUID().uuidString).\(format.preferredPathExtension)")
+            if existing { try Data("existing".utf8).write(to: destination) }
+            view.qaExportCurrentView(to: destination, format: format, visibleOnly: visibleOnly)
+            try wait(until: { !view.isExporting }, timeout: 15, failure: "CSV table export timed out")
+            return destination
+        }
+        let wide = (0..<513).map { "column\($0)" }.joined(separator: ",")
+        var memoryNames: [String]?
+        view.onLoadInMemoryRequest = { _, _, names in memoryNames = names }
+        for (text, record) in [
+            ("a,b\n" + String(repeating: "1,2\n", count: 40) + "3,4,DO_NOT_DROP\n", 42),
+            (wide + "\n" + wide + "\n", 1),
+        ] {
+            let delegate = try load(text)
+            if record == 1 {
+                view.qaRequestLoadInMemory()
+                try wait(until: { delegate.lastError != nil || memoryNames != nil }, timeout: 5,
+                         failure: "Wide header import did not finish")
+                guard memoryNames == nil, delegate.lastError?.localizedDescription.contains("513") == true else {
+                    throw QAError.failed("CSV in-memory import dropped header fields")
+                }
+            }
+            for format in [TabularExportFormat.csv, .jsonLines, .parquet] {
+                let destination = try export(format, existing: true)
+                guard delegate.lastError?.localizedDescription.contains("Record \(record) ") == true,
+                      try Data(contentsOf: destination) == Data("existing".utf8) else {
+                    throw QAError.failed("A wider record silently replaced the \(format) export")
+                }
+            }
+            let visible = try String(contentsOf: export(.csv, visibleOnly: true), encoding: .utf8)
+            guard visible.hasSuffix(record == 1 ? "column511\n" : "3,4\n") else {
+                throw QAError.failed("Explicit visible-only export was incorrect")
+            }
+        }
+        let longName = String(repeating: "X", count: 70_000) + "_END"
+        var delegate = try load("\(longName),b\n1,2\n")
+        view.qaRequestLoadInMemory()
+        try wait(until: { memoryNames != nil }, timeout: 5, failure: "Missing long-header import request")
+        guard memoryNames == [longName, "b"] else { throw QAError.failed("The resident import used a shortened header") }
+        guard try String(contentsOf: export(.csv), encoding: .utf8) == "\(longName),b\n1,2\n",
+              try String(contentsOf: export(.jsonLines), encoding: .utf8).contains(longName) else {
+            throw QAError.failed("The export used a shortened header")
+        }
+        guard try Data(contentsOf: export(.parquet, existing: true)) == Data("existing".utf8),
+              delegate.lastError != nil else { throw QAError.failed("An oversized Parquet header was truncated") }
+
+        delegate = try load("group,amount\nA,10\nB,20\n")
+        view.qaMoveDataColumn(1, toVisualIndex: 1)
+        guard try String(contentsOf: export(.csv), encoding: .utf8) == "amount,group\n10,A\n20,B\n",
+              try String(contentsOf: export(.jsonLines), encoding: .utf8).hasPrefix("{\"amount\":\"10\",\"group\":\"A\"}") else {
+            throw QAError.failed("CSV and JSON Lines exports must follow the grid's visual order")
+        }
+        let parquet = try export(.parquet)
+        try checkAsync {
+            let service = try ParquetQueryService(url: parquet)
+            let metadata = try await service.open()
+            let page = try await service.page(offset: 0, limit: 2)
+            await service.close()
+            guard metadata.columns.map(\.name) == ["amount", "group"], page.rows[0].map(\.value) == ["10", "A"] else {
+                throw QAError.failed("Parquet export did not retain displayed column order")
+            }
+        }
+        guard let table = descendant(of: view, as: CSVRangeTableView.self),
+              let bar = descendant(of: view, as: CSVAnalysisBar.self) else { throw QAError.failed("Missing CSV table") }
+        for _ in 0..<2 {
+            ready = false
+            view.qaCycleHeaderSort(column: 1)
+            try wait(until: { ready }, timeout: 5, failure: "Integrity fixture sort failed")
+        }
+        table.selectAll(nil)
+        try checkAsync {
+            guard try await bar.selectedText(includingHeaders: true) == "amount\tgroup\n20\tB\n10\tA" else {
+                throw QAError.failed("Copy lost the displayed sort or column order")
+            }
+        }
+        delegate.isSourceTextValidated = false
+        try checkAsync {
+            do {
+                _ = try await bar.selectedText()
+                throw QAError.failed("Unvalidated CSV source could be copied")
+            } catch is CSVAnalysisError {}
+        }
+        delegate.isSourceTextValidated = true
+        // Simulate a transcoded document and subsequent Save As while the
+        // table still holds the UTF-8 working snapshot.
+        guard let originalBytes = "group,amount\nA,10\nB,20\n".data(using: .utf16) else {
+            throw QAError.failed("Could not build the UTF-16 export fixture")
+        }
+        for format in TabularExportFormat.allCases {
+            let originalURL = directory.appendingPathComponent("protected-\(format.preferredPathExtension).csv")
+            try originalBytes.write(to: originalURL)
+            delegate.originalSourceURL = originalURL
+            view.qaExportCurrentView(to: originalURL, format: format, visibleOnly: format == .csv)
+            try wait(until: { !view.isExporting }, timeout: 5, failure: "Source protection timed out")
+            guard delegate.lastError as? LighTxtCoreError == .copyDestinationMatchesDocument else {
+                throw QAError.failed("Table export was allowed to target the original file")
+            }
+            try checkAsync {
+                do {
+                    _ = try await bar.selectedText(destination: .init(originalURL))
+                    throw QAError.failed("TSV selection was allowed to target the original file")
+                } catch LighTxtCoreError.copyDestinationMatchesDocument {}
+            }
+            guard try Data(contentsOf: originalURL) == originalBytes else {
+                throw QAError.failed("An export overwrote the original file")
+            }
+        }
+        ready = false
+        view.qaApplyContainsFilter(column: 0, value: "A")
+        try wait(until: { ready && table.numberOfRows == 1 }, timeout: 5, failure: "Group filter did not apply")
+        guard view.completedDataRowCount == 2 else { throw QAError.failed("Import count used filtered rows") }
+        ready = false
+        view.qaDeleteColumn(0)
+        try wait(until: { ready && table.numberOfRows == 2 }, timeout: 5, failure: "Column deletion did not finish")
+        try checkAsync {
+            guard let source = try bar.source?(true) else { throw QAError.failed("No pivot source") }
+            let result = try await CSVPivotResult.calculate(dimensions: [], metrics: [.init(operation: .sum, field: 0)],
+                scan: source.scan, knownRowCount: source.rowCount)
+            guard source.rowCount == 2, result.recordCount == 2, result.rows.first?.values == [30] else {
+                throw QAError.failed("A deleted column's filter was reapplied to pivot metrics")
+            }
+        }
+        withExtendedLifetime(delegate) {}
+        let original = "\u{FEFF}1,20\r\n2,40\r\n3,60\r\n"
+        delegate = try load(original, header: false)
+        ready = false
+        view.qaDeleteRows(sourceRecords: [0, 1])
+        try wait(until: { ready && table.numberOfRows == 1 }, timeout: 5, failure: "Row deletion did not finish")
+        let expected = Data("\u{FEFF}3,60\r\n".utf8)
+        guard try delegate.engine.snapshot().materializedData() == expected, delegate.engine.undo(),
+              try delegate.engine.snapshot().materializedData() == Data(original.utf8), delegate.engine.redo() else {
+            throw QAError.failed("Deleting rows altered the BOM or could not be undone")
+        }
+        try delegate.engine.save()
+        guard try FileBackedPieceTable(opening: url).snapshot().materializedData() == expected else {
+            throw QAError.failed("Reopened CSV did not preserve the BOM")
+        }
+        view.deactivate()
+    }
+
     private static func checkCellAnalysis(in directory: URL) throws {
         let url = directory.appendingPathComponent("contributions.csv")
         try """
@@ -1850,8 +2019,16 @@ struct CSVTableRuntimeQA {
         else { throw QAError.failed("Double-click did not edit the selected currency cell") }
         editor.selectAll(nil)
         editor.insertText("$500.00", replacementRange: editor.selectedRange())
-        guard view.commitPendingEdit(), try delegate.engine.snapshot().utf8String(in: 0..<delegate.editorDocumentByteCount).contains("$500.00,$205.02")
+        guard let edited = try bar.source?(true),
+              try delegate.engine.snapshot().utf8String(in: 0..<delegate.editorDocumentByteCount).contains("$500.00,$205.02")
         else { throw QAError.failed("Currency text entered in the field editor did not commit to the CSV") }
+        try checkAsync {
+            let result = try await CSVPivotResult.calculate(dimensions: [], metrics: [.init(operation: .sum, field: 1)],
+                scan: edited.scan, knownRowCount: edited.rowCount)
+            guard result.rows.first?.values == [8_067.58] else {
+                throw QAError.failed("Pivot captured the snapshot before the final field edit")
+            }
+        }
 
         pivot.performClick(nil)
         guard let sideWindow = NSApp.windows.first(where: { $0 !== window && $0.title.hasPrefix("PivotViz") && $0.isVisible })
@@ -1912,6 +2089,7 @@ struct CSVTableRuntimeQA {
 @MainActor
 private final class QACSVDelegate: CSVMutationEditorDelegate, LighTxtDocumentSession {
     let engine: FileBackedPieceTable
+    var originalSourceURL: URL?
     private(set) var lastError: Error?
     private(set) var commitCount = 0
     var onCommit: (() -> Void)?
@@ -1924,7 +2102,7 @@ private final class QACSVDelegate: CSVMutationEditorDelegate, LighTxtDocumentSes
     var editorDocumentByteCount: Int64 { engine.byteCount }
     var editorSyntaxFileType: SyntaxFileType { .csv }
     var isReadOnly: Bool { false }
-    var isSourceTextValidated: Bool { true }
+    var isSourceTextValidated = true
     func setDelimitedTextDelimiter(_ delimiter: DelimitedTextDelimiter) {}
     func editorSnapshot() throws -> DocumentSnapshot { try engine.snapshot() }
     func editorReadBytes(in range: Range<Int64>) throws -> Data {

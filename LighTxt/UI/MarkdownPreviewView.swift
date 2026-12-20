@@ -1,5 +1,4 @@
 import AppKit
-import QuartzCore
 
 /// A native, WebKit-free Markdown reader. Only a bounded byte window is ever
 /// decoded or given to TextKit, so rendered view remains safe for very large
@@ -7,7 +6,11 @@ import QuartzCore
 @MainActor
 final class MarkdownPreviewView: NSView, NSTextViewDelegate {
     static let maximumViewportBytes = 48 * 1_024
-    private static let preferredViewportBytes = 32 * 1_024
+    // Tall windows can show tens of KiB of Markdown links at once. Reserve
+    // the remainder of the 48 KiB cap for alignment to whole lines.
+    private var preferredViewportBytes: Int {
+        min(44 * 1_024, max(32 * 1_024, Int(bounds.height) * 32))
+    }
     private static let maximumLineAlignmentProbeBytes = 8 * 1_024
     private static let renderingQueue = DispatchQueue(
         label: "app.lightxt.markdown-render",
@@ -33,7 +36,8 @@ final class MarkdownPreviewView: NSView, NSTextViewDelegate {
     private var viewportRange: Range<Int64> = 0..<0
     private var sourceByteCount: Int64 = 0
     private var isApplyingViewport = false
-    private var suppressEdgeRecenteringUntil: CFTimeInterval = 0
+    private var lastScrollY: CGFloat = 0
+    private var isActive = false
     private var recenterWork: DispatchWorkItem?
     private var renderGeneration: UInt64 = 0
     private var renderCancellation: CancellationToken?
@@ -46,7 +50,13 @@ final class MarkdownPreviewView: NSView, NSTextViewDelegate {
     private enum ViewportPlacement {
         case beginning
         case centered(on: Int64)
+        case scrolling(forward: Bool)
         case preserveTop(byteOffset: Int64, screenOffset: CGFloat)
+
+        var showsProgress: Bool {
+            if case .scrolling = self { return false }
+            return true
+        }
     }
 
     override init(frame frameRect: NSRect) {
@@ -71,6 +81,7 @@ final class MarkdownPreviewView: NSView, NSTextViewDelegate {
     }
 
     func reloadDocument() {
+        isActive = editorDelegate != nil
         renderGeneration &+= 1
         recenterWork?.cancel()
         renderCancellation?.cancel()
@@ -85,6 +96,7 @@ final class MarkdownPreviewView: NSView, NSTextViewDelegate {
     }
 
     func scrollTo(byteOffset: Int64) {
+        recenterWork?.cancel()
         renderGeneration &+= 1
         renderCancellation?.cancel()
         loadViewport(
@@ -95,6 +107,7 @@ final class MarkdownPreviewView: NSView, NSTextViewDelegate {
     }
 
     func deactivate() {
+        isActive = false
         renderGeneration &+= 1
         recenterWork?.cancel()
         renderCancellation?.cancel()
@@ -106,7 +119,7 @@ final class MarkdownPreviewView: NSView, NSTextViewDelegate {
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         applyAppearance()
-        if editorDelegate != nil { reloadDocument() }
+        if isActive { reloadDocument() }
     }
 
     override func layout() {
@@ -127,9 +140,11 @@ final class MarkdownPreviewView: NSView, NSTextViewDelegate {
         textView.isVerticallyResizable = true
         textView.isHorizontallyResizable = false
         textView.autoresizingMask = [.width]
-        textView.textContainer?.widthTracksTextView = true
+        textView.textContainer?.widthTracksTextView = false
         textView.textContainer?.lineFragmentPadding = 0
-        textView.layoutManager?.allowsNonContiguousLayout = true
+        // Only a small, bounded slice is installed. Its exact height is needed
+        // for stable scrolling, including the last row of an NSTextTable.
+        textView.layoutManager?.allowsNonContiguousLayout = false
         textView.setAccessibilityLabel("Rendered Markdown")
         applyAppearance()
     }
@@ -189,6 +204,9 @@ final class MarkdownPreviewView: NSView, NSTextViewDelegate {
         placement: ViewportPlacement
     ) {
         guard let delegate = editorDelegate else {
+            renderCancellation = nil
+            progress.stopAnimation(nil)
+            sourceByteCount = 0
             textView.string = ""
             viewportRange = 0..<0
             updateVirtualScroller(at: 0)
@@ -198,6 +216,7 @@ final class MarkdownPreviewView: NSView, NSTextViewDelegate {
         do {
             snapshot = try delegate.editorSnapshot()
         } catch {
+            renderCancellation = nil
             progress.stopAnimation(nil)
             onStatusChange?(error.localizedDescription, false)
             delegate.editorDidFail(error)
@@ -205,14 +224,16 @@ final class MarkdownPreviewView: NSView, NSTextViewDelegate {
         }
         sourceByteCount = max(0, snapshot.byteCount)
         let center = min(max(0, requestedOffset), sourceByteCount)
-        onStatusChange?("Rendering Markdown…", true)
-        progress.startAnimation(nil)
+        if placement.showsProgress {
+            onStatusChange?("Rendering Markdown…", true)
+            progress.startAnimation(nil)
+        }
         renderCancellation?.cancel()
         let cancellation = CancellationToken()
         renderCancellation = cancellation
-        let preferredBytes = Self.preferredViewportBytes
+        let preferredBytes = preferredViewportBytes
         let maximumBytes = Self.maximumViewportBytes
-        let probeBytes = Self.maximumLineAlignmentProbeBytes
+        let probeBytes = min(Self.maximumLineAlignmentProbeBytes, (maximumBytes - preferredBytes) / 2)
         Self.renderingQueue.async { [weak self] in
             do {
                 let payload = try MarkdownViewportLoader.load(
@@ -240,6 +261,7 @@ final class MarkdownPreviewView: NSView, NSTextViewDelegate {
                     guard let self,
                           self.renderGeneration == generation,
                           !cancellation.isCancelled else { return }
+                    self.renderCancellation = nil
                     self.progress.stopAnimation(nil)
                     self.onStatusChange?(error.localizedDescription, false)
                     self.editorDelegate?.editorDidFail(error)
@@ -258,7 +280,23 @@ final class MarkdownPreviewView: NSView, NSTextViewDelegate {
         guard generation == renderGeneration,
               !cancellation.isCancelled,
               let delegate = editorDelegate else { return }
+        renderCancellation = nil
         let applyStarted = ContinuousClock.now
+        // Track the line actually at the top when the result arrives. During
+        // trackpad momentum it can be many lines beyond the triggering event.
+        let destination: ViewportPlacement
+        if case let .scrolling(forward) = placement {
+            let top = visibleSourceByteRange.lowerBound
+            guard forward ? payload.range.upperBound > viewportRange.upperBound
+                          : payload.range.lowerBound < viewportRange.lowerBound else { return }
+            // A reversal during preparation must not move the reader away
+            // from a line that has since scrolled out of the incoming window.
+            guard payload.range.contains(top) else { return }
+            let y = verticalPosition(forSourceByteOffset: top) - scrollView.contentView.bounds.minY
+            destination = .preserveTop(byteOffset: top, screenOffset: y)
+        } else {
+            destination = placement
+        }
         let rendered = MarkdownNativeRenderer.renderDocument(
             payload.prepared,
             appearance: effectiveAppearance,
@@ -270,9 +308,8 @@ final class MarkdownPreviewView: NSView, NSTextViewDelegate {
         textView.textStorage?.setAttributedString(rendered.attributedString)
         renderedSourceLineUTF16Starts = rendered.sourceLineUTF16Starts
         synchronizeTextGeometry()
-        restore(placement)
+        restore(destination)
         isApplyingViewport = false
-        suppressEdgeRecenteringUntil = CACurrentMediaTime() + 0.35
         currentSourceOffset = visibleSourceByteRange.lowerBound
         updateVirtualScroller(at: currentSourceOffset)
         progress.stopAnimation(nil)
@@ -303,10 +340,12 @@ final class MarkdownPreviewView: NSView, NSTextViewDelegate {
         if abs(textView.frame.width - width) > 0.5 {
             textView.setFrameSize(NSSize(width: width, height: max(1, textView.frame.height)))
         }
-        textView.textContainer?.containerSize = NSSize(
-            width: width,
-            height: CGFloat.greatestFiniteMagnitude
-        )
+        let columnWidth = max(1, width - 2 * textView.textContainerInset.width)
+        if textView.textContainer?.containerSize.width != columnWidth {
+            textView.textContainer?.containerSize = NSSize(
+                width: columnWidth, height: CGFloat.greatestFiniteMagnitude
+            )
+        }
         guard let layoutManager = textView.layoutManager,
               let textContainer = textView.textContainer else { return }
         layoutManager.ensureLayout(for: textContainer)
@@ -320,7 +359,7 @@ final class MarkdownPreviewView: NSView, NSTextViewDelegate {
         }
     }
 
-    private func updateVirtualScroller(at offset: Int64) {
+    private func updateVirtualScroller(at offset: Int64, visible range: Range<Int64>? = nil) {
         guard sourceByteCount > 0 else {
             virtualScroller.doubleValue = 0
             virtualScroller.knobProportion = 1
@@ -328,8 +367,11 @@ final class MarkdownPreviewView: NSView, NSTextViewDelegate {
             return
         }
         virtualScroller.isEnabled = true
-        let visible = visibleSourceByteRange
-        virtualScroller.doubleValue = min(1, max(0, Double(offset) / Double(sourceByteCount)))
+        let visible = range ?? visibleSourceByteRange
+        let atEnd = viewportRange.upperBound == sourceByteCount &&
+            scrollView.contentView.bounds.maxY >= textView.frame.height - 0.5
+        virtualScroller.doubleValue = atEnd && offset > 0 ? 1 :
+            min(1, max(0, Double(offset) / Double(sourceByteCount)))
         virtualScroller.knobProportion = min(
             1,
             max(0.02, Double(max(1, visible.count)) / Double(sourceByteCount))
@@ -351,7 +393,12 @@ final class MarkdownPreviewView: NSView, NSTextViewDelegate {
         fraction = min(1, max(0, fraction))
         sender.doubleValue = fraction
         let target = Int64(Double(sourceByteCount) * fraction)
-        if viewportRange.lowerBound <= target, target <= viewportRange.upperBound {
+        recenterWork?.cancel()
+        renderGeneration &+= 1
+        renderCancellation?.cancel()
+        renderCancellation = nil
+        if viewportRange.contains(target) || (target == sourceByteCount && viewportRange.upperBound == target) {
+            progress.stopAnimation(nil)
             isApplyingViewport = true
             restore(.centered(on: target))
             isApplyingViewport = false
@@ -359,11 +406,9 @@ final class MarkdownPreviewView: NSView, NSTextViewDelegate {
             updateVirtualScroller(at: currentSourceOffset)
             return
         }
-        renderGeneration &+= 1
         let generation = renderGeneration
-        recenterWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
+            guard let self, self.renderGeneration == generation else { return }
             self.loadViewport(
                 centeredAt: target,
                 generation: generation,
@@ -371,38 +416,35 @@ final class MarkdownPreviewView: NSView, NSTextViewDelegate {
             )
         }
         recenterWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.016, execute: work)
     }
 
     @objc private func clipBoundsChanged(_ notification: Notification) {
-        guard !isApplyingViewport,
+        guard isActive, !isApplyingViewport, !isSynchronizingTextGeometry,
               textView.frame.height > 1 else { return }
         let bounds = scrollView.contentView.bounds
-        let scrollable = max(1, textView.frame.height - bounds.height)
-        let fraction = min(1, max(0, bounds.minY / scrollable))
+        let delta = bounds.minY - lastScrollY
+        lastScrollY = bounds.minY
         let visible = visibleSourceByteRange
-        let approximate = visible.lowerBound
-        currentSourceOffset = approximate
-        updateVirtualScroller(at: approximate)
+        currentSourceOffset = visible.lowerBound
+        updateVirtualScroller(at: currentSourceOffset, visible: visible)
 
-        guard sourceByteCount > Int64(viewportRange.count) else { return }
-
-        let nearTop = fraction < 0.04 && viewportRange.lowerBound > 0
-        let nearBottom = fraction > 0.96 && viewportRange.upperBound < sourceByteCount
-        guard CACurrentMediaTime() >= suppressEdgeRecenteringUntil,
-              nearTop || nearBottom else { return }
+        // Start before the last screenful. A continuous stream of wheel
+        // events must never postpone loading the next window.
+        let scrollable = textView.frame.height - bounds.height
+        guard renderCancellation == nil, scrollable > 0, delta != 0 else { return }
+        let forward = delta > 0
+        guard forward
+            ? bounds.minY >= 0.72 * scrollable && viewportRange.upperBound < sourceByteCount
+            : bounds.minY <= 0.28 * scrollable && viewportRange.lowerBound > 0 else { return }
+        // Allow for densely linked tables, where a screenful can span
+        // more than half of the window's source bytes.
+        let half = Int64(preferredViewportBytes / 2)
+        let edge = forward
+            ? min(viewportRange.upperBound, visible.lowerBound + half)
+            : max(viewportRange.lowerBound, visible.upperBound - half)
         renderGeneration &+= 1
-        let generation = renderGeneration
-        recenterWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            self?.loadViewport(
-                centeredAt: approximate,
-                generation: generation,
-                placement: .preserveTop(byteOffset: approximate, screenOffset: 0)
-            )
-        }
-        recenterWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
+        loadViewport(centeredAt: edge, generation: renderGeneration, placement: .scrolling(forward: forward))
     }
 
     private var visibleSourceByteRange: Range<Int64> {
@@ -425,6 +467,14 @@ final class MarkdownPreviewView: NSView, NSTextViewDelegate {
         )
         let lastCharacter = max(characterRange.location, NSMaxRange(characterRange) - 1)
         let lastSourceLine = Self.floorIndex(of: lastCharacter, in: renderedSourceLineUTF16Starts)
+        // A single wrapped paragraph can span multiple windows. In that
+        // case the line alone gives no scroll position inside the window.
+        if sourceLineStartOffsets.count == 1, let length = textView.textStorage?.length, length > 0 {
+            let scale = Double(viewportRange.count) / Double(length)
+            let lower = viewportRange.lowerBound + Int64(Double(characterRange.location) * scale)
+            let upper = viewportRange.lowerBound + Int64(Double(NSMaxRange(characterRange)) * scale)
+            return min(lower, viewportRange.upperBound)..<min(upper, viewportRange.upperBound)
+        }
         let lower = sourceLineStartOffsets[min(firstSourceLine, sourceLineStartOffsets.count - 1)]
         let nextLine = min(lastSourceLine + 1, sourceLineStartOffsets.count)
         let upper = nextLine < sourceLineStartOffsets.count
@@ -440,9 +490,12 @@ final class MarkdownPreviewView: NSView, NSTextViewDelegate {
         case .beginning:
             targetY = 0
         case .centered(let offset):
-            targetY = verticalPosition(forSourceByteOffset: offset) - clip.bounds.height / 2
+            targetY = offset == sourceByteCount ? textView.frame.height
+                : verticalPosition(forSourceByteOffset: offset) - clip.bounds.height / 2
         case let .preserveTop(offset, screenOffset):
             targetY = verticalPosition(forSourceByteOffset: offset) - screenOffset
+        case .scrolling:
+            return // Resolved against the live anchor just before publication.
         }
         let maximumY = max(0, textView.frame.height - clip.bounds.height)
         clip.scroll(to: NSPoint(
@@ -450,6 +503,7 @@ final class MarkdownPreviewView: NSView, NSTextViewDelegate {
             y: min(max(0, targetY), maximumY)
         ))
         scrollView.reflectScrolledClipView(clip)
+        lastScrollY = clip.bounds.minY
     }
 
     private func verticalPosition(forSourceByteOffset offset: Int64) -> CGFloat {
@@ -459,10 +513,13 @@ final class MarkdownPreviewView: NSView, NSTextViewDelegate {
               layoutManager.numberOfGlyphs > 0 else { return 0 }
         let sourceLine = Self.floorIndex(of: offset, in: sourceLineStartOffsets)
         let renderedSourceLine = min(sourceLine, renderedSourceLineUTF16Starts.count - 1)
-        let character = min(
-            renderedSourceLineUTF16Starts[renderedSourceLine],
-            max(0, textView.string.utf16.count - 1)
-        )
+        let length = textView.textStorage?.length ?? 0
+        var position = renderedSourceLineUTF16Starts[renderedSourceLine]
+        if sourceLineStartOffsets.count == 1, !viewportRange.isEmpty {
+            let fraction = Double(offset - viewportRange.lowerBound) / Double(viewportRange.count)
+            position = max(0, Int(fraction * Double(length)))
+        }
+        let character = min(position, max(0, length - 1))
         let glyph = min(
             layoutManager.glyphIndexForCharacter(at: character),
             layoutManager.numberOfGlyphs - 1
@@ -519,16 +576,36 @@ private nonisolated enum MarkdownViewportLoader {
         if cancellation.isCancelled { throw CancellationError() }
         let bytes = try snapshot.data(in: range)
         if cancellation.isCancelled { throw CancellationError() }
+        let local = boundedLines(in: bytes, centeredAt: Int(center - range.lowerBound))
         let prepared = try MarkdownSemanticPreparer.prepare(
-            bytes: bytes,
+            bytes: bytes[local],
             cancellation: cancellation
         )
-        let lineStarts = prepared.sourceLineByteOffsets.map { range.lowerBound + Int64($0) }
+        let start = range.lowerBound + Int64(local.lowerBound - bytes.startIndex)
+        let lineStarts = prepared.sourceLineByteOffsets.map { start + Int64($0) }
         return MarkdownViewportPayload(
-            range: range.lowerBound..<(range.lowerBound + Int64(bytes.count)),
+            range: start..<(start + Int64(local.count)),
             prepared: prepared,
             sourceLineStartOffsets: lineStarts
         )
+    }
+
+    /// TextKit work depends on paragraph count as well as bytes. Keep a
+    /// dense list from creating thousands of styled paragraphs per scroll.
+    private static func boundedLines(in bytes: Data, centeredAt center: Int) -> Range<Int> {
+        let limit = 192
+        var starts = [bytes.startIndex]
+        bytes.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            for i in raw.indices where raw[i] == 0x0A || raw[i] == 0x0D {
+                if raw[i] == 0x0D, i + 1 < raw.count, raw[i + 1] == 0x0A { continue }
+                starts.append(bytes.startIndex + i + 1)
+            }
+        }
+        guard starts.count > limit else { return bytes.startIndex..<bytes.endIndex }
+        let line = starts.lastIndex { $0 <= bytes.startIndex + center } ?? 0
+        let first = max(0, min(line - limit / 2, starts.count - limit))
+        let last = first + limit
+        return starts[first]..<(last < starts.count ? starts[last] : bytes.endIndex)
     }
 
     private static func alignedRange(
@@ -567,10 +644,10 @@ private nonisolated enum MarkdownViewportLoader {
                 }
             }
         }
+        lower = try alignUTF8Start(lower, total: total, snapshot: snapshot)
         if upper - lower > Int64(maximumByteCount) {
             upper = lower + Int64(maximumByteCount)
         }
-        lower = try alignUTF8Start(lower, total: total, snapshot: snapshot)
         upper = try alignUTF8End(upper, lower: lower, total: total, snapshot: snapshot)
         return lower..<max(lower, upper)
     }
@@ -688,7 +765,14 @@ nonisolated enum MarkdownSemanticPreparer {
     }
 
     private static func inline(_ markdown: String) -> AttributedString {
-        (try? AttributedString(
+        // Plain cells and blank lines need no Foundation Markdown parser.
+        guard markdown.utf8.contains(where: {
+            switch $0 {
+            case 0x26, 0x2A, 0x3C, 0x5B, 0x5C, 0x5F, 0x60, 0x7E: return true
+            default: return false
+            }
+        }) else { return AttributedString(markdown) }
+        return (try? AttributedString(
             markdown: markdown,
             options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
         )) ?? AttributedString(markdown)

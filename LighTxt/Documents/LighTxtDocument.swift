@@ -171,7 +171,7 @@ final class LighTxtDocumentController: NSDocumentController, NSMenuDelegate {
         alert.addButton(withTitle: "Not Now").keyEquivalent = "\u{1b}"
         apply.keyEquivalent = "\r"
 
-        let width: CGFloat = 470
+        let width: CGFloat = 520
         let rowHeight: CGFloat = 52
         let height = rowHeight * CGFloat(entries.count)
         let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: width, height: min(height, 5 * rowHeight)))
@@ -184,7 +184,7 @@ final class LighTxtDocumentController: NSDocumentController, NSMenuDelegate {
             let y = height - CGFloat(index + 1) * rowHeight
             let untitled = entry.metadata.task?.values["untitled"] == "true"
             let name = entry.metadata.task?.displayName ?? (untitled ? "Untitled" : entry.baseURL.lastPathComponent)
-            let labelWidth = list.frame.width - 150
+            let labelWidth = list.frame.width - 200
             let title = NSTextField(labelWithString: name)
             title.font = NSFont.systemFont(ofSize: NSFont.systemFontSize, weight: .medium)
             title.frame = NSRect(x: 0, y: y + 25, width: labelWidth, height: 18)
@@ -201,8 +201,9 @@ final class LighTxtDocumentController: NSDocumentController, NSMenuDelegate {
             subtitle.toolTip = details
             list.addSubview(subtitle)
 
-            let menu = NSPopUpButton(frame: NSRect(x: labelWidth + 8, y: y + 13, width: 136, height: 26))
-            menu.addItems(withTitles: ["Recover", "Keep for Later", "Discard"])
+            let menu = NSPopUpButton(frame: NSRect(x: labelWidth + 8, y: y + 13, width: 186, height: 26))
+            let recoverTitle = entry.requiresUntitledRecovery ? "Recover as Untitled" : "Recover"
+            menu.addItems(withTitles: [recoverTitle, "Keep for Later", "Discard"])
             menu.setAccessibilityLabel("Recovery action for " + name)
             list.addSubview(menu)
             menus.append(menu)
@@ -248,7 +249,9 @@ final class LighTxtDocumentController: NSDocumentController, NSMenuDelegate {
         completion: @escaping (Bool) -> Void
     ) {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let result = Result { try store.recover(identifier: entry.identifier) }
+            let result = Result {
+                try store.recover(identifier: entry.identifier, asUntitled: entry.requiresUntitledRecovery)
+            }
             DispatchQueue.main.async {
                 guard let self else {
                     completion(false)
@@ -258,7 +261,9 @@ final class LighTxtDocumentController: NSDocumentController, NSMenuDelegate {
                     let recovered = try result.get()
                     let base = Self.documentIdentityURL(for: entry.baseURL)
                     let existing = self.documents.compactMap { $0 as? LighTxtDocument }.filter { document in
-                        guard entry.metadata.task?.values["untitled"] != "true", let url = document.fileURL else { return false }
+                        guard !recovered.entry.requiresUntitledRecovery,
+                              entry.metadata.task?.values["untitled"] != "true",
+                              let url = document.fileURL else { return false }
                         return Self.documentIdentityURL(for: url) == base
                     }
                     let conflictingEdits = existing.contains { $0.session.isEdited || $0.isDocumentEdited }
@@ -1454,6 +1459,10 @@ final class LighTxtDocument: NSDocument {
         let cancellation = CancellationToken()
         saveCancellation = cancellation
         isSaving = true
+        // Freeze mutations before coordination starts. Keep ordinary saves
+        // editable and leave any independent navigation review in force.
+        session.isSavingToNewDestination = saveRoute == .saveAs
+            && url.standardizedFileURL.resolvingSymlinksInPath() != engine.documentURL
         let byteCount = engine.byteCount
         LighTxtSignpost.begin("DocumentSave", bytes: byteCount)
         NotificationCenter.default.post(
@@ -1532,6 +1541,7 @@ final class LighTxtDocument: NSDocument {
                 if self.saveCancellation === cancellation {
                     self.saveCancellation = nil
                     self.isSaving = false
+                    self.session.isSavingToNewDestination = false
                 }
                 switch result {
                 case .success:

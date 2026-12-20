@@ -11,6 +11,50 @@ final class CSVAnalysisTests: XCTestCase {
         }
     }
 
+    func testSelectionProjectsExactQuotedTSVWithHeadersAndBoundedClipboard() async throws {
+        let long = String(repeating: "雪", count: 70_000)
+        let selection = TabularSelection(columns: [2, 0], rows: IndexSet([0, 2]), headers: { columns in
+            columns.map { ["key", "unused", "a\tb"][$0] }
+        }, scan: scanner([["a\"b", "hidden", long], ["skip", "", ""], [nil, nil, "x\r\ny"]]))
+        let expected = "\"a\tb\"\tkey\n" + long + "\t\"a\"\"b\"\n\"x\r\ny\"\t"
+        let copied = try await selection.write(clipboardLimit: expected.utf8.count)
+        XCTAssertEqual(copied, expected)
+        do {
+            _ = try await selection.write(clipboardLimit: expected.utf8.count - 1)
+            XCTFail("An oversized selection must not be truncated or partially copied.")
+        } catch is CSVAnalysisError { }
+        let target = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".tsv")
+        defer { try? FileManager.default.removeItem(at: target) }
+        let initial = try TabularSelection.Destination(target)
+        _ = try await selection.write(to: initial, clipboardLimit: 1)
+        XCTAssertEqual(try Data(contentsOf: target), Data((expected + "\n").utf8))
+        let incomplete = TabularSelection(columns: [0], rows: IndexSet([0, 1]), headers: nil) { _, _, visit in
+            try visit(["partial"])
+        }
+        do {
+            _ = try await incomplete.write(to: .init(target))
+            XCTFail("An incomplete selection replaced the destination.")
+        } catch is CSVAnalysisError { }
+        do {
+            _ = try await selection.write(to: .init(target), originalURL: target)
+            XCTFail("Selection export replaced its source document.")
+        } catch LighTxtCoreError.copyDestinationMatchesDocument { }
+        do {
+            _ = try await incomplete.write(to: initial)
+            XCTFail("The export started after a new file appeared at its destination.")
+        } catch LighTxtCoreError.fileChangedExternally { }
+        XCTAssertEqual(try Data(contentsOf: target), Data((expected + "\n").utf8))
+    }
+
+    func testTypedSelectionSkipsNumericLookingTextAfterColumnReordering() async throws {
+        let stats = try await CSVCellStatistics.calculate(columns: [1, 0], rows: IndexSet([0, 1]),
+            scan: scanner([["0042", "1.25"], ["3", nil]]), numericColumns: [1])
+        XCTAssertEqual(stats.cells, 4)
+        XCTAssertEqual(stats.filled, 3)
+        XCTAssertEqual(stats.numeric, 1)
+        XCTAssertEqual(stats.sum, 1.25)
+    }
+
     func testMixedSelectionAndExactSpilledMedian() async throws {
         let input = scanner([["ignored", "12", nil], ["no", " 2 ", "4"], ["text", "NaN", "6"],
                              ["none", "", "inf"]])

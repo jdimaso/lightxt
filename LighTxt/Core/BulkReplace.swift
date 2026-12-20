@@ -252,6 +252,11 @@ extension FileBackedPieceTable {
 
 private nonisolated final class TemporaryRewriteOutput {
     private static let outputBufferSize = 256 << 10
+    // One output is tied to a single immutable source revision. Nearby gaps
+    // between matches can share a checked read, even across piece boundaries.
+    private static let inputBufferSize: Int64 = 64 << 10
+    private var inputRange: Range<Int64> = 0..<0
+    private var input = Data()
 
     private var descriptor: Int32
     private var path: String?
@@ -289,6 +294,22 @@ private nonisolated final class TemporaryRewriteOutput {
         cancellation: CancellationToken?,
         sourceProgress: ((Int64) -> Void)?
     ) throws {
+        guard !range.isEmpty else { return }
+        if cancellation?.isCancelled == true { throw CancellationError() }
+        if sourceProgress == nil, range.count <= 4_096 {
+            if range.lowerBound < inputRange.lowerBound || range.upperBound > inputRange.upperBound {
+                let length = min(Self.inputBufferSize, snapshot.byteCount - range.lowerBound)
+                let readRange = range.lowerBound..<(range.lowerBound + length)
+                input = try snapshot.data(in: readRange)
+                inputRange = readRange
+            }
+            let start = Int(range.lowerBound - inputRange.lowerBound)
+            try input.withUnsafeBytes { bytes in
+                try append(UnsafeRawBufferPointer(rebasing: bytes[start..<(start + range.count)]),
+                           cancellation: cancellation)
+            }
+            return
+        }
         var consumed: Int64 = 0
         try snapshot.forEachByteSlice(in: range) { bytes in
             try append(bytes, cancellation: cancellation)

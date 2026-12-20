@@ -142,6 +142,9 @@ error_code validateValue(
         for (auto fieldResult : object) {
             SIMDJSON_TRY(fieldResult.error());
             auto field = fieldResult.value_unsafe();
+            // On-demand iteration leaves keys escaped. Reading the value alone
+            // would accept malformed escapes in otherwise valid objects.
+            SIMDJSON_TRY(field.unescaped_key().error());
             SIMDJSON_TRY(validateValue(field.value(), depth + 1, counts, progress));
         }
     } else if (type == simdjson::ondemand::json_type::string) {

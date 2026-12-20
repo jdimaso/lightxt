@@ -106,6 +106,7 @@ struct StructuredViewRuntimeQA {
         try assertLongSearchResultEllipsizes()
         try assertBoundedAndCancellablePreviewReads()
         try assertStructureInteractionsAndZoom()
+        try assertJSONLinkClicks()
         try assertIndependentNavigationTabs(sourceResult)
         try renderReadableJSON(appearance: .aqua, to: output.appendingPathComponent("json-readability-light.png"))
         try renderReadableJSON(appearance: .darkAqua, to: output.appendingPathComponent("json-readability-dark.png"))
@@ -115,7 +116,7 @@ struct StructuredViewRuntimeQA {
 
         print(
             "Structured View runtime QA passed: find-only 1000pt layout, exact Unicode source highlight, "
-                + "bounded/cancellable previews, single-expand/double-collapse, 15–28pt zoom with fitting rows, "
+                + "bounded/cancellable previews, single-expand/double-collapse, click and Command-click web links, 15–28pt zoom with fitting rows, "
                 + "YAML off-viewport search navigation, JSON row layout and contrast in both appearances, and accessibility labels."
         )
     }
@@ -516,6 +517,56 @@ struct StructuredViewRuntimeQA {
         navigation.showsResults = false
         guard navigation.showsResults, outline.isHidden, !results.isHidden else {
             throw QAError.failed("Navigation selected an unavailable Outline tab")
+        }
+    }
+
+    private static func assertJSONLinkClicks() throws {
+        let destination = "https://example.org/export?sig=" + String(repeating: "a", count: 700)
+        let display = String(destination.prefix(180))
+        let links = JSONWebLink.links(in: destination).compactMap { $0.inQuotedText(display) }
+        let node = StructureSidebarNode(identifier: "export", title: "export_url",
+            subtitle: "String", valueText: "“\(display)…”", valueType: "String", webLinks: links,
+            range: 10..<750, kind: .scalar)
+        for width: CGFloat in [900, 460] {
+            let tree = StructureSidebarView()
+            tree.presentation = .fullWorkspace
+            let window = host(tree, size: NSSize(width: width, height: 400), appearance: .aqua)
+            defer { window.close() }
+            tree.applyTreeSnapshot([node], title: "JSON Explorer", preservingExpansion: false)
+            settle(window)
+            guard let outline = recursiveSubviews(of: tree).compactMap({ $0 as? NSOutlineView }).first else {
+                throw QAError.failed("Missing link outline")
+            }
+            let fields = try jsonFields(for: node, in: outline)
+            guard let label = fields.value as? JSONLinkLabel,
+                  label.attributedStringValue.attribute(.underlineStyle, at: 2, effectiveRange: nil) != nil else {
+                throw QAError.failed("JSON link was not marked in the value label")
+            }
+            var opened: [String] = []
+            label.openURL = { opened.append($0.absoluteString); return true }
+            let point = label.convert(NSPoint(x: 34, y: label.bounds.midY), to: nil)
+            let key = fields.key.convert(NSPoint(x: 5, y: fields.key.bounds.midY), to: nil)
+            guard label.link(atWindowPoint: key) == nil,
+                  label.link(atWindowPoint: point)?.absoluteString == destination else {
+                throw QAError.failed("Link hit target missed the value or included the field name")
+            }
+            for modifiers: NSEvent.ModifierFlags in [[], .command] {
+                guard let event = NSEvent.mouseEvent(with: .leftMouseDown, location: point,
+                    modifierFlags: modifiers, timestamp: 1, windowNumber: window.windowNumber,
+                    context: nil, eventNumber: 1, clickCount: 1, pressure: 1) else {
+                    throw QAError.failed("Could not exercise the JSON outline mouse handler")
+                }
+                outline.mouseDown(with: event)
+            }
+            guard opened == [destination, destination] else {
+                throw QAError.failed("Click and Command-click must each open the complete URL once")
+            }
+            label.stringValue = "ordinary text"
+            label.setWebLinks([])
+            guard label.link(atWindowPoint: point) == nil,
+                  label.attributedStringValue.attribute(.link, at: 2, effectiveRange: nil) == nil else {
+                throw QAError.failed("A reused JSON cell retained a stale destination")
+            }
         }
     }
 

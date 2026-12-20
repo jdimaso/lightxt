@@ -57,6 +57,7 @@ final class StructureSidebarNode: NSObject {
     /// subtitle remains available to accessibility and source-context tools.
     let valueText: String?
     let valueType: String?
+    let webLinks: [JSONWebLink]
     let range: Range<Int64>
     let kind: SyntaxFoldKind?
     let role: StructureSidebarNodeRole
@@ -71,6 +72,7 @@ final class StructureSidebarNode: NSObject {
         subtitle: String,
         valueText: String? = nil,
         valueType: String? = nil,
+        webLinks: [JSONWebLink] = [],
         range: Range<Int64>,
         kind: SyntaxFoldKind?,
         role: StructureSidebarNodeRole = .content,
@@ -84,6 +86,7 @@ final class StructureSidebarNode: NSObject {
         self.subtitle = subtitle
         self.valueText = valueText
         self.valueType = valueType
+        self.webLinks = webLinks
         self.range = range
         self.kind = kind
         self.role = role
@@ -1265,6 +1268,9 @@ private final class StructureOutlineView: NSOutlineView {
         let clickedDisclosure = clickedRow >= 0
             && frameOfOutlineCell(atRow: clickedRow).contains(point)
         let node = clickedRow >= 0 ? item(atRow: clickedRow) as? StructureSidebarNode : nil
+        if !clickedDisclosure, let node, !node.webLinks.isEmpty,
+           let cell = view(atColumn: 0, row: clickedRow, makeIfNecessary: false) as? StructureRowView,
+           cell.subtitleLabel.openLink(for: event) { return }
         let wasSelected = clickedRow >= 0 && selectedRowIndexes.contains(clickedRow)
         super.mouseDown(with: event)
         guard !clickedDisclosure, let node else { return }
@@ -1336,7 +1342,7 @@ private final class StructureSelectionRowView: NSTableRowView {
 private final class StructureRowView: NSTableCellView {
     private let kindIcon = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "")
-    private let subtitleLabel = NSTextField(labelWithString: "")
+    let subtitleLabel = JSONLinkLabel(labelWithString: "")
     private let typeBadge = StructureTypeBadge(labelWithString: "")
 
     init(identifier: NSUserInterfaceItemIdentifier, inline: Bool) {
@@ -1465,6 +1471,7 @@ private final class StructureRowView: NSTableCellView {
             titleLabel.textColor = titleColor
         }
         subtitleLabel.textColor = typed ? (container ? keyColor : primary) : secondary
+        subtitleLabel.setWebLinks(node.childState == .loading ? [] : node.webLinks)
         typeBadge.stringValue = node.valueType ?? ""
         typeBadge.isHidden = node.valueType == nil
         typeBadge.textColor = keyColor

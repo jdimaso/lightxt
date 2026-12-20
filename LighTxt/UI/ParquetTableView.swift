@@ -45,18 +45,17 @@ final class ParquetTableView: NSView, NSTableViewDataSource, NSTableViewDelegate
     private let scrollView = NSScrollView()
     private let tableView = ParquetReadOnlyTableView()
     // A PivotViz window can outlive or detach from its source grid. Only the last
-    // reader closes the shared materialized table, on the service's own executor.
-    private final class ResidentCSVSource: Sendable {
-        let service: CSVInMemoryQueryService
-        init(_ service: CSVInMemoryQueryService) { self.service = service }
+    // reader closes the shared connection, on the service's own executor.
+    private final class TableSource: Sendable {
+        let service: any TabularQueryService
+        init(_ service: any TabularQueryService) { self.service = service }
         deinit {
             let service = service
             Task { await service.close() }
         }
     }
-    private var residentCSV: ResidentCSVSource?
+    private var tableSource: TableSource?
     private let analysisBar = CSVAnalysisBar()
-    private var analysisHeight: NSLayoutConstraint?
     private let queryLoadingOverlay = TabularQueryLoadingOverlayView(
         title: "Loading Parquet data", accessibilityLabel: "Updating Parquet table results", preferredWidth: 450
     )
@@ -64,7 +63,7 @@ final class ParquetTableView: NSView, NSTableViewDataSource, NSTableViewDelegate
     private var sourceURL: URL?
     private var sourceKind: SourceKind = .parquet
     private var sourceRowNumberOffset: Int64 = 1
-    private var service: (any TabularQueryService)?
+    private var service: (any TabularQueryService)? { tableSource?.service }
     private var returnButtonWidthConstraint: NSLayoutConstraint?
     private var metadata: ParquetMetadata?
     private var requestedColumns: [Int] = []
@@ -173,7 +172,6 @@ final class ParquetTableView: NSView, NSTableViewDataSource, NSTableViewDelegate
         exportTask?.cancel()
         pageTasks.values.forEach { $0.task.cancel() }
         structuredDetailTasks.values.forEach { $0.task.cancel() }
-        if residentCSV == nil { service?.cancelCurrentQuery() }
     }
 
     override func layout() {
@@ -204,7 +202,9 @@ final class ParquetTableView: NSView, NSTableViewDataSource, NSTableViewDelegate
         url: URL,
         delimiter: DelimitedTextDelimiter,
         firstRowIsHeader: Bool,
-        columnNames: [String]
+        columnNames: [String],
+        expectedDataRowCount: Int64? = nil,
+        originalURL: URL? = nil
     ) {
         do {
             try beginLoad(
@@ -213,10 +213,11 @@ final class ParquetTableView: NSView, NSTableViewDataSource, NSTableViewDelegate
                     configuration: CSVInMemoryConfiguration(
                         columnNames: columnNames,
                         delimiter: delimiter,
-                        firstRowIsHeader: firstRowIsHeader
+                        firstRowIsHeader: firstRowIsHeader,
+                        expectedDataRowCount: expectedDataRowCount
                     )
                 ),
-                url: url,
+                url: originalURL ?? url,
                 kind: .csvInMemory
             )
             sourceRowNumberOffset = firstRowIsHeader ? 2 : 1
@@ -239,8 +240,7 @@ final class ParquetTableView: NSView, NSTableViewDataSource, NSTableViewDelegate
         generation &+= 1
         let currentGeneration = generation
         sourceURL = url.standardizedFileURL
-        self.service = service
-        residentCSV = (service as? CSVInMemoryQueryService).map(ResidentCSVSource.init)
+        tableSource = TableSource(service)
         showQueryLoadingOverlay(
             title: kind == .parquet ? "Loading Parquet data" : "Loading CSV into memory",
             detail: kind == .parquet
@@ -431,12 +431,7 @@ final class ParquetTableView: NSView, NSTableViewDataSource, NSTableViewDelegate
         loadedUniqueValuesSearchText = ""
         loadedUniqueValuesFacetFilters = []
         hasLoadedUniqueValuesPage = false
-        if residentCSV == nil, let closingService = service {
-            closingService.cancelCurrentQuery()
-            Task { await closingService.close() }
-        }
-        service = nil
-        residentCSV = nil
+        tableSource = nil
         sourceURL = nil
         metadata = nil
         columnsButton.isEnabled = false
@@ -571,25 +566,39 @@ final class ParquetTableView: NSView, NSTableViewDataSource, NSTableViewDelegate
             return self.dataColumn(self.tableView.tableColumns[visual])
         }
         analysisBar.connect(tableView)
+        tableView.cellMode = true
+        tableView.activateCell = { [weak self] cell in
+            self?.toggleStructuredCell(visualColumn: cell.column, row: cell.row) ?? false
+        }
         tableView.cellFocusChanged = { [weak self] in self?.publishPosition() }
         analysisBar.source = { [weak self] _ in
-            guard let self, let resident = self.residentCSV,
-                  let metadata = self.metadata, !self.isProjectionQueryInFlight,
+            guard let self, let reader = self.tableSource, self.hasPublishedPage,
+                  !self.isProjectionQueryInFlight,
                   !self.isQueryLoadingOverlayVisible, !self.requiresExplicitReload else {
-                throw CSVAnalysisError("Wait for the in-memory CSV query to finish.")
+                throw CSVAnalysisError("Wait for the table query to finish.")
             }
-            let fields = self.visibleColumns.map { CSVAnalysisField(id: $0.index, name: $0.name) }
-            guard let first = metadata.columns.first?.index, !fields.isEmpty else {
-                throw CSVAnalysisError("There are no CSV columns to analyze.")
+            let visible = self.visibleColumns
+            let fields = visible.map { CSVAnalysisField(id: $0.index, name: $0.name) }
+            guard let first = fields.first?.id else {
+                throw CSVAnalysisError("There are no columns to analyze.")
             }
             let base = self.serviceQuery()
-            return CSVAnalysisBar.Source(title: self.window?.title ?? "CSV", fields: fields, rowCount: self.totalRowCount) { columns, rows, visit in
+            var source = CSVAnalysisBar.Source(title: self.window?.title ?? "Table", fields: fields, rowCount: self.totalRowCount) { columns, rows, visit in
                 let query = ParquetTableQuery(filters: base.filters, sort: rows == nil ? nil : base.sort,
                     projectedColumnIndexes: columns.isEmpty ? [first] : columns)
-                _ = try await resident.service.forEachExportRow(query: query, selectedRows: rows) {
+                _ = try await reader.service.forEachExportRow(query: query, selectedRows: rows) {
                     _, values in try visit(columns.isEmpty ? [] : values)
                 }
             }
+            source.originalURL = self.sourceURL
+            if let parquet = reader.service as? ParquetQueryService {
+                source.numericColumns = Set(visible.filter(\.isNumeric).map(\.index))
+                source.nativePivot = { [reader] dimensions, metrics in
+                    defer { withExtendedLifetime(reader) {} }
+                    return try await parquet.pivot(filters: base.filters, dimensions: dimensions, metrics: metrics)
+                }
+            }
+            return source
         }
     }
 
@@ -617,9 +626,7 @@ final class ParquetTableView: NSView, NSTableViewDataSource, NSTableViewDelegate
         addSubview(queryLoadingOverlay)
         analysisBar.translatesAutoresizingMaskIntoConstraints = false
         addSubview(analysisBar)
-        analysisHeight = analysisBar.heightAnchor.constraint(equalToConstant: sourceKind == .csvInMemory ? 34 : 0)
-        analysisHeight?.isActive = true
-        analysisBar.isHidden = sourceKind != .csvInMemory
+        analysisBar.heightAnchor.constraint(equalToConstant: 34).isActive = true
         queryLoadingOverlay.isHidden = true
         let returnButtonWidth = returnToFileBackedCSVButton.widthAnchor.constraint(equalToConstant: 0)
         returnButtonWidthConstraint = returnButtonWidth
@@ -665,9 +672,7 @@ final class ParquetTableView: NSView, NSTableViewDataSource, NSTableViewDelegate
 
     private func updateSourceModeControls() {
         let isCSVInMemory = sourceKind == .csvInMemory
-        analysisBar.isHidden = !isCSVInMemory
-        analysisHeight?.constant = isCSVInMemory ? 34 : 0
-        tableView.cellMode = isCSVInMemory
+        tableView.selectsWholeRowsOnSelectAll = !isCSVInMemory
         returnToFileBackedCSVButton.isHidden = !isCSVInMemory
         returnButtonWidthConstraint?.constant = isCSVInMemory ? 154 : 0
         progress.setAccessibilityLabel(
@@ -2058,6 +2063,7 @@ final class ParquetTableView: NSView, NSTableViewDataSource, NSTableViewDelegate
             let accessStarted = url.startAccessingSecurityScopedResource()
             defer { if accessStarted { url.stopAccessingSecurityScopedResource() } }
             expectedDestination = try TabularExportSink.expectedDestination(at: url)
+            try TabularExportSink.validateDestination(url, expected: expectedDestination, originalURL: sourceURL)
         } catch {
             report(error)
             return
@@ -2180,7 +2186,7 @@ final class ParquetTableView: NSView, NSTableViewDataSource, NSTableViewDelegate
             guard completed == expectedRows else {
                 throw ParquetQueryError.queryFailed("The table row count changed during export.")
             }
-            try sink.finish()
+            try sink.finish(isCancelled: { Task.isCancelled })
             return completed
         } catch {
             sink.cancel()

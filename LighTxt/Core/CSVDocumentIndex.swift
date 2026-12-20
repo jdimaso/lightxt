@@ -216,8 +216,7 @@ public nonisolated final class CSVRowIndex: @unchecked Sendable {
         if upper == byteCount {
             // A trailing CR/LF already completed its row. Otherwise EOF closes
             // the final (possibly quoted) record without materializing it.
-            if next.recordStart < byteCount,
-               !(next.pendingCarriageReturn && next.recordStart == byteCount) {
+            if max(next.recordStart, next.logicalStart) < byteCount {
                 next.completedRecords += 1
             }
             next.pendingCarriageReturn = false
@@ -327,6 +326,8 @@ public nonisolated final class CSVRowIndex: @unchecked Sendable {
                     containingByteOffsets: entries.map(\.offset),
                     checkpointRecord: Int64(checkpointIndex) * capture.interval,
                     startOffset: capture.checkpoints[checkpointIndex],
+                    endOffset: checkpointIndex + 1 < capture.checkpoints.count
+                        ? capture.checkpoints[checkpointIndex + 1] : byteCount,
                     cancellation: cancellation
                 )
                 for (entry, location) in zip(entries, locations) {
@@ -378,10 +379,14 @@ public nonisolated final class CSVRowIndex: @unchecked Sendable {
         let checkpointIndex = Int(checkpointIndex64)
         let checkpointRecord = Int64(checkpointIndex) * capture.interval
         let startOffset = capture.checkpoints[checkpointIndex]
+        // A sorted page can touch many distant checkpoints. Stop each read
+        // at the next known record boundary after the requested range.
+        let following = Int((actualUpper - 1) / capture.interval) + 1
         return try locateRecords(
             requestedRecord..<actualUpper,
             checkpointRecord: checkpointRecord,
             startOffset: startOffset,
+            endOffset: following < capture.checkpoints.count ? capture.checkpoints[following] : byteCount,
             cancellation: cancellation
         )
     }
@@ -738,6 +743,7 @@ public nonisolated final class CSVRowIndex: @unchecked Sendable {
         _ requestedRecords: Range<Int64>,
         checkpointRecord: Int64,
         startOffset: Int64,
+        endOffset: Int64,
         cancellation: CancellationCheck?
     ) throws -> [RecordLocation] {
         var currentRecord = checkpointRecord
@@ -750,9 +756,9 @@ public nonisolated final class CSVRowIndex: @unchecked Sendable {
         var found: [RecordLocation] = []
         found.reserveCapacity(Int(requestedRecords.count))
 
-        while offset < byteCount {
+        while offset < endOffset {
             if cancellation?() == true { throw IndexError.cancelled }
-            let upper = min(byteCount, offset + Int64(configuration.readChunkByteCount))
+            let upper = min(endOffset, offset + Int64(configuration.readChunkByteCount))
             let requested = offset..<upper
             let data = try reader(requested)
             guard data.count == Int(requested.count) else {
@@ -793,7 +799,7 @@ public nonisolated final class CSVRowIndex: @unchecked Sendable {
                     atFieldStart = true
                 } else if byte == 0x0A || byte == 0x0D {
                     var completeEnd = position + 1
-                    if byte == 0x0D, position + 1 < byteCount {
+                    if byte == 0x0D, position + 1 < endOffset {
                         let nextByte: UInt8
                         if localOffset + 1 < data.count {
                             // Dense RFC-4180 files normally use CRLF. The LF is
@@ -842,6 +848,7 @@ public nonisolated final class CSVRowIndex: @unchecked Sendable {
             offset = upper
         }
 
+        guard endOffset == byteCount else { throw IndexError.inconsistentCheckpointData }
         if requestedRecords.contains(currentRecord), recordStart < byteCount {
             found.append(RecordLocation(
                 record: currentRecord,
@@ -856,6 +863,7 @@ public nonisolated final class CSVRowIndex: @unchecked Sendable {
         containingByteOffsets requestedOffsets: [Int64],
         checkpointRecord: Int64,
         startOffset: Int64,
+        endOffset: Int64,
         cancellation: CancellationCheck?
     ) throws -> [RecordLocation?] {
         guard !requestedOffsets.isEmpty else { return [] }
@@ -869,9 +877,9 @@ public nonisolated final class CSVRowIndex: @unchecked Sendable {
         var requestedIndex = 0
         var resolved = Array<RecordLocation?>(repeating: nil, count: requestedOffsets.count)
 
-        while offset < byteCount {
+        while offset < endOffset {
             if cancellation?() == true { throw IndexError.cancelled }
-            let upper = min(byteCount, offset + Int64(configuration.readChunkByteCount))
+            let upper = min(endOffset, offset + Int64(configuration.readChunkByteCount))
             let requested = offset..<upper
             let data = try reader(requested)
             guard data.count == Int(requested.count) else {
@@ -912,7 +920,7 @@ public nonisolated final class CSVRowIndex: @unchecked Sendable {
                     atFieldStart = true
                 } else if byte == 0x0A || byte == 0x0D {
                     var completeEnd = position + 1
-                    if byte == 0x0D, position + 1 < byteCount {
+                    if byte == 0x0D, position + 1 < endOffset {
                         let nextByte: UInt8
                         if localOffset + 1 < data.count {
                             nextByte = data[localOffset + 1]
@@ -957,7 +965,8 @@ public nonisolated final class CSVRowIndex: @unchecked Sendable {
             offset = upper
         }
 
-        if recordStart < byteCount {
+        guard endOffset == byteCount else { throw IndexError.inconsistentCheckpointData }
+        if recordStart < byteCount, withStateLock({ $0.logicalStart }) < byteCount {
             let location = RecordLocation(
                 record: currentRecord,
                 contentRange: recordStart..<byteCount,

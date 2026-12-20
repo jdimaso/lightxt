@@ -119,6 +119,7 @@ struct MarkdownRendererRuntimeQA {
         }
         let asyncSample = try assertAsyncViewportAndStalePublicationGate()
         let partialTableSummary = try assertPartialTableWindow()
+        try assertContinuousScrolling()
         var scrollingSummary = ""
         if CommandLine.arguments.count >= 4 {
             let scrollingFixtureURL = URL(fileURLWithPath: CommandLine.arguments[3])
@@ -933,6 +934,55 @@ struct MarkdownRendererRuntimeQA {
             return .greatestFiniteMagnitude
         }
         return maximum - minimum
+    }
+
+    /// Exercise the production notification path with no pause between
+    /// handoffs. The reader should already be loading at 80% of a window.
+    private static func assertContinuousScrolling() throws {
+        let sources = [
+            (0..<2_000).map { "Line \($0) with **bold** and [a link](https://example.com) 🌿" }
+                .joined(separator: "\r\n"),
+            String(repeating: "a🌿e", count: 19_000)
+        ]
+        for source in sources {
+            let preview = MarkdownPreviewView(frame: NSRect(x: 0, y: 0, width: 1_000, height: 720))
+            let delegate = QAMarkdownDelegate(source: source)
+            preview.layoutSubtreeIfNeeded()
+            preview.editorDelegate = delegate
+            defer { preview.deactivate() }
+            try wait(until: { delegate.lastExposedRange != nil }, timeout: 5,
+                     failure: "Initial Markdown viewport never published")
+            guard let scroll = descendant(of: preview, as: NSScrollView.self),
+                  let text = scroll.documentView as? NSTextView else {
+                throw QAError.failed("Missing Markdown document")
+            }
+            for forward in [true, false] {
+                var windows = 0
+                while let old = delegate.lastExposedRange {
+                    if forward ? old.upperBound == delegate.editorDocumentByteCount : old.lowerBound == 0 { break }
+                    let maximumY = text.frame.height - scroll.contentSize.height
+                    guard maximumY > 0, windows < 80 else {
+                        throw QAError.failed("Markdown stopped advancing at \(old)")
+                    }
+                    let clip = scroll.contentView
+                    for fraction in (forward ? [0.74, 0.77, 0.80] : [0.26, 0.23, 0.20]) {
+                        clip.scroll(to: NSPoint(x: 0, y: maximumY * fraction))
+                        scroll.reflectScrolledClipView(clip)
+                        NotificationCenter.default.post(name: NSView.boundsDidChangeNotification, object: clip)
+                    }
+                    try wait(until: { delegate.lastExposedRange != old }, timeout: 3,
+                             failure: "Continuous scrolling stalled at \(old)")
+                    guard let next = delegate.lastExposedRange,
+                          next.count <= MarkdownPreviewView.maximumViewportBytes,
+                          old.overlaps(next), !text.string.contains("\u{fffd}"),
+                          forward ? next.upperBound > old.upperBound : next.lowerBound < old.lowerBound else {
+                        throw QAError.failed("Markdown lost position or a scalar on handoff from \(old)")
+                    }
+                    windows += 1
+                }
+                guard windows > 1 else { throw QAError.failed("Expected several Markdown windows") }
+            }
+        }
     }
 
     private static func assertProductionScrolling(

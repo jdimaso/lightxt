@@ -470,6 +470,8 @@ qa_structured_view() {
         LighTxt/UI/LighTxtTheme.swift \
         LighTxt/UI/FindBarView.swift \
         LighTxt/UI/StructureSearchResultBuilder.swift \
+        LighTxt/Core/JSONWebLink.swift \
+        LighTxt/UI/JSONLinkLabel.swift \
         LighTxt/UI/StructureSidebarView.swift \
         LighTxt/UI/DocumentNavigationView.swift \
         Tests/Runtime/StructuredViewRuntimeQA.swift
@@ -497,6 +499,7 @@ qa_csv_session_mutation() {
         LighTxt/Core/BulkReplace.swift \
         LighTxt/Core/StreamingSearch.swift \
         LighTxt/Core/ExternalFileMonitor.swift \
+        LighTxt/Core/JSONWebLink.swift \
         LighTxt/Core/StreamingJSONStructureIndex.swift \
         LighTxt/Syntax/SyntaxTypes.swift \
         LighTxt/Syntax/SyntaxByteUtilities.swift \
@@ -600,6 +603,7 @@ qa_editor_scrolling() {
         LighTxt/Syntax/SyntaxFoldDiscovery.swift \
         LighTxt/Syntax/ViewportSyntaxHighlighter.swift \
         LighTxt/UI/LighTxtComfortScroller.swift \
+        LighTxt/Core/JSONWebLink.swift \
         LighTxt/UI/VirtualTextEditorView.swift \
         Tests/Runtime/EditorScrollingRuntimeQA.swift
     "$executable" "$fixture" "$output"
@@ -665,6 +669,7 @@ qa_prettify_lifecycle() {
         LighTxt/Syntax/ViewportSyntaxHighlighter.swift \
         LighTxt/Syntax/ViewportPrettifier.swift \
         LighTxt/UI/LighTxtComfortScroller.swift \
+        LighTxt/Core/JSONWebLink.swift \
         LighTxt/UI/VirtualTextEditorView.swift \
         LighTxt/UI/DocumentChromeViews.swift \
         LighTxt/UI/PrettifiedViewportView.swift \

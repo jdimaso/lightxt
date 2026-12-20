@@ -52,26 +52,32 @@ public nonisolated struct CSVInMemoryConfiguration: Sendable, Equatable {
     public let columnNames: [String]
     public let delimiter: UInt8
     public let firstRowIsHeader: Bool
+    /// Number of unfiltered data records in the completed file-backed index.
+    public let expectedDataRowCount: Int64?
 
     public init(
         columnNames: [String],
         delimiter: UInt8 = DelimitedTextDelimiter.comma.rawValue,
-        firstRowIsHeader: Bool = false
+        firstRowIsHeader: Bool = false,
+        expectedDataRowCount: Int64? = nil
     ) {
         self.columnNames = columnNames
         self.delimiter = delimiter
         self.firstRowIsHeader = firstRowIsHeader
+        self.expectedDataRowCount = expectedDataRowCount
     }
 
     public init(
         columnNames: [String],
         delimiter: DelimitedTextDelimiter,
-        firstRowIsHeader: Bool = false
+        firstRowIsHeader: Bool = false,
+        expectedDataRowCount: Int64? = nil
     ) {
         self.init(
             columnNames: columnNames,
             delimiter: delimiter.rawValue,
-            firstRowIsHeader: firstRowIsHeader
+            firstRowIsHeader: firstRowIsHeader,
+            expectedDataRowCount: expectedDataRowCount
         )
     }
 }
@@ -575,6 +581,11 @@ public actor CSVInMemoryQueryService: TabularQueryService {
         securityScope.stop()
 
         let rowCount = try await countRows(query: ParquetTableQuery())
+        if let expected = configuration.expectedDataRowCount, rowCount != expected {
+            throw CSVInMemoryQueryError.loadFailed(
+                "The import produced \(rowCount.formatted()) data rows, but the file contains \(expected.formatted()). Continue in the file-backed view to preserve row positions."
+            )
+        }
         let visibleNames = Array(configuration.columnNames.prefix(limits.maximumPresentedColumns))
         let columns = visibleNames.enumerated().map { index, name in
             ParquetColumn(index: index, name: name, typeName: "VARCHAR", isNullable: false)
@@ -727,7 +738,9 @@ public actor CSVInMemoryQueryService: TabularQueryService {
         guard Set(query.filters.map(\.column)).count == query.filters.count else {
             throw CSVInMemoryQueryError.invalidFilter("Each column can have only one filter.")
         }
-        var aggregateBytes = 0
+        guard query.fitsFilterByteBudget else {
+            throw CSVInMemoryQueryError.invalidFilter("Combined filter text is too large.")
+        }
         var aggregateSelectedValues = 0
         for filter in query.filters {
             guard columns.indices.contains(filter.column) else {
@@ -740,16 +753,11 @@ public actor CSVInMemoryQueryService: TabularQueryService {
                 throw CSVInMemoryQueryError.invalidFilter("Too many values are selected in one column.")
             }
             aggregateSelectedValues += filter.selectedValues.count
-            aggregateBytes += filter.containsText.utf8.count
             for value in filter.selectedValues {
                 if case let .text(text) = value {
                     guard text.utf8.count <= limits.maximumFilterValueCharacters else {
                         throw CSVInMemoryQueryError.invalidFilter("A selected value is too large.")
                     }
-                    aggregateBytes += text.utf8.count
-                }
-                guard aggregateBytes <= ParquetQueryService.Limits.maximumAggregateFilterBytes else {
-                    throw CSVInMemoryQueryError.invalidFilter("Combined filter text is too large.")
                 }
             }
         }

@@ -90,7 +90,7 @@ nonisolated final class TabularExportSink: @unchecked Sendable {
     private let staging: StagingArea
     private var descriptor: Int32
     private var isFinished = false
-    private var rowCount: Int64 = 0
+    private let output: BufferedExportWriter
 
     init(
         targetURL: URL,
@@ -140,6 +140,7 @@ nonisolated final class TabularExportSink: @unchecked Sendable {
         self.targetExisted = targetExisted
         self.staging = staging
         self.descriptor = descriptor
+        self.output = BufferedExportWriter(descriptor: descriptor, path: staging.file.path)
 
         if format != .jsonLines, let headers {
             try appendDelimitedRow(headers.map(Optional.some))
@@ -155,6 +156,20 @@ nonisolated final class TabularExportSink: @unchecked Sendable {
         try FileFingerprint.atPath(url.standardizedFileURL.path)
     }
 
+    /// An export may contain a subset or a different representation of
+    /// the data. The source must remain available to the open document.
+    static func validateDestination(_ url: URL, expected: FileFingerprint?, originalURL: URL?) throws {
+        guard let originalURL else { return }
+        let source = originalURL.standardizedFileURL.resolvingSymlinksInPath()
+        guard source != url.standardizedFileURL.resolvingSymlinksInPath() else {
+            throw LighTxtCoreError.copyDestinationMatchesDocument
+        }
+        if let expected, let current = try FileFingerprint.atPath(source.path),
+           expected.device == current.device, expected.inode == current.inode {
+            throw LighTxtCoreError.copyDestinationMatchesDocument
+        }
+    }
+
     func append(row: [String?]) throws {
         guard descriptor >= 0, !isFinished else {
             throw LighTxtCoreError.io(operation: "append export row", path: target.path, code: EBADF)
@@ -164,7 +179,6 @@ nonisolated final class TabularExportSink: @unchecked Sendable {
         } else {
             try appendDelimitedRow(row)
         }
-        rowCount += 1
     }
 
     /// Writes a self-describing record through the same atomic JSON Lines
@@ -178,8 +192,18 @@ nonisolated final class TabularExportSink: @unchecked Sendable {
         try writeByte(0x0A)
     }
 
-    func finish() throws {
+    /// The caller has already encoded the exact bytes, including any whitespace.
+    func appendRawBytes(_ bytes: UnsafeRawBufferPointer) throws {
+        guard descriptor >= 0, !isFinished else {
+            throw LighTxtCoreError.io(operation: "append export", path: target.path, code: EBADF)
+        }
+        try output.write(bytes)
+    }
+
+    func finish(isCancelled: () -> Bool = { false }) throws {
         guard descriptor >= 0, !isFinished else { return }
+        if isCancelled() { throw CancellationError() }
+        try output.flush(isCancelled: isCancelled)
         if fsync(descriptor) != 0 {
             throw LighTxtCoreError.io(operation: "synchronize export", path: staging.file.path, code: errno)
         }
@@ -192,6 +216,7 @@ nonisolated final class TabularExportSink: @unchecked Sendable {
         guard try FileFingerprint.atPath(target.path) == expectedDestination else {
             throw LighTxtCoreError.fileChangedExternally(path: target.path)
         }
+        if isCancelled() { throw CancellationError() }
         if targetExisted {
             _ = try FileManager.default.replaceItemAt(
                 target,
@@ -220,12 +245,17 @@ nonisolated final class TabularExportSink: @unchecked Sendable {
         for (index, value) in values.enumerated() {
             if index > 0 { try writeByte(delimiter) }
             guard let value else { continue }
-            try writeDelimitedField(value, delimiter: delimiter)
+            try Self.writeDelimitedField(value, delimiter: delimiter, write: write, writeByte: writeByte)
         }
         try writeByte(0x0A)
     }
 
-    private func writeDelimitedField(_ value: String, delimiter: UInt8) throws {
+    /// Keep clipboard TSV and streamed file exports byte-for-byte consistent.
+    @inline(__always)
+    static func writeDelimitedField(
+        _ value: String, delimiter: UInt8,
+        write: (Data) throws -> Void, writeByte: (UInt8) throws -> Void
+    ) rethrows {
         let data = Data(value.utf8)
         let needsQuotes = data.contains(delimiter)
             || data.contains(0x22)
@@ -239,7 +269,8 @@ nonisolated final class TabularExportSink: @unchecked Sendable {
         var start = data.startIndex
         while let quote = data[start...].firstIndex(of: 0x22) {
             if start < quote { try write(data.subdata(in: start..<quote)) }
-            try write(Data([0x22, 0x22]))
+            try writeByte(0x22)
+            try writeByte(0x22)
             start = data.index(after: quote)
         }
         if start < data.endIndex { try write(data.subdata(in: start..<data.endIndex)) }
@@ -302,30 +333,11 @@ nonisolated final class TabularExportSink: @unchecked Sendable {
     }
 
     private func writeByte(_ byte: UInt8) throws {
-        var value = byte
-        try withUnsafeBytes(of: &value) { bytes in
-            try write(bytes)
-        }
+        try output.writeByte(byte)
     }
 
     private func write(_ data: Data) throws {
-        try data.withUnsafeBytes { try write($0) }
-    }
-
-    private func write(_ bytes: UnsafeRawBufferPointer) throws {
-        guard let base = bytes.baseAddress else { return }
-        var offset = 0
-        while offset < bytes.count {
-            let result = Darwin.write(descriptor, base.advanced(by: offset), bytes.count - offset)
-            if result < 0 {
-                if errno == EINTR { continue }
-                throw LighTxtCoreError.io(operation: "write export", path: staging.file.path, code: errno)
-            }
-            guard result > 0 else {
-                throw LighTxtCoreError.io(operation: "write export", path: staging.file.path, code: EIO)
-            }
-            offset += result
-        }
+        try data.withUnsafeBytes { try output.write($0) }
     }
 
     private static func makeStagingArea(for target: URL, targetExists: Bool) throws -> StagingArea {
@@ -357,5 +369,60 @@ nonisolated final class TabularExportSink: @unchecked Sendable {
             directory: directory,
             file: directory.appendingPathComponent(UUID().uuidString)
         )
+    }
+}
+
+/// Single producer. The enclosing staging transaction owns the descriptor and
+/// flushes only on success. Dropping this buffer never writes to a closed file.
+nonisolated final class BufferedExportWriter {
+    private static let capacity = 64 * 1_024
+    private var buffer = [UInt8]()
+    private let descriptor: Int32
+    private let path: String
+    private let writeBytes: (Int32, UnsafeRawPointer, Int) -> Int
+
+    init(
+        descriptor: Int32,
+        path: String,
+        writeBytes: @escaping (Int32, UnsafeRawPointer, Int) -> Int = Darwin.write
+    ) {
+        self.descriptor = descriptor
+        self.path = path
+        self.writeBytes = writeBytes
+        buffer.reserveCapacity(Self.capacity)
+    }
+
+    func writeByte(_ byte: UInt8, isCancelled: () -> Bool = { false }) throws {
+        if buffer.count == Self.capacity { try flush(isCancelled: isCancelled) }
+        buffer.append(byte)
+    }
+
+    func write(_ bytes: UnsafeRawBufferPointer, isCancelled: () -> Bool = { false }) throws {
+        if bytes.count > Self.capacity - buffer.count { try flush(isCancelled: isCancelled) }
+        if bytes.count >= Self.capacity {
+            try writeAll(bytes, isCancelled: isCancelled)
+        } else {
+            buffer.append(contentsOf: bytes)
+        }
+    }
+
+    func flush(isCancelled: () -> Bool = { false }) throws {
+        guard !buffer.isEmpty else { return }
+        try buffer.withUnsafeBytes { try writeAll($0, isCancelled: isCancelled) }
+        buffer.removeAll(keepingCapacity: true)
+    }
+
+    private func writeAll(_ bytes: UnsafeRawBufferPointer, isCancelled: () -> Bool) throws {
+        guard let base = bytes.baseAddress else { return }
+        var offset = 0
+        while offset < bytes.count {
+            if isCancelled() { throw CancellationError() }
+            let count = writeBytes(descriptor, base.advanced(by: offset), bytes.count - offset)
+            if count < 0, errno == EINTR { continue }
+            guard count > 0 else {
+                throw LighTxtCoreError.io(operation: "write export", path: path, code: count == 0 ? EIO : errno)
+            }
+            offset += count
+        }
     }
 }

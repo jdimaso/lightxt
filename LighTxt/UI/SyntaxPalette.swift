@@ -42,8 +42,6 @@ enum SyntaxPalette {
             .foregroundColor: LighTxtTheme.resolved(color(for: kind), for: appearance)
         ]
         switch kind {
-        case .heading, .keyword, .key, .tag:
-            result[.font] = NSFont.monospacedSystemFont(ofSize: 13, weight: .semibold)
         case .comment:
             result[.obliqueness] = 0.08
         case .error:

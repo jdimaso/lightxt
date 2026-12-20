@@ -3,6 +3,61 @@ import XCTest
 @testable import LighTxt
 
 final class CSVInMemoryQueryServiceTests: XCTestCase {
+    func testImportRejectsDataWiderThanDiscoveredColumns() async throws {
+        let directory = try Self.makeFixtureDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appendingPathComponent("wider.csv")
+        try Data(("id,price\n" + String(repeating: "1,10\n", count: 40) + "2,20,extra\n").utf8).write(to: source)
+        let service = try CSVInMemoryQueryService(url: source, configuration: .init(
+            columnNames: ["id", "price"], firstRowIsHeader: true, expectedDataRowCount: 41
+        ), libraryURL: try Self.duckDBLibraryURL())
+        defer { Task { await service.close() } }
+        do {
+            _ = try await service.open()
+            XCTFail("The import silently omitted an extra column.")
+        } catch CSVInMemoryQueryError.loadFailed { }
+    }
+
+    func testImportWithSkippedEmptyRowFailsBeforePublishingMetadata() async throws {
+        let directory = try Self.makeFixtureDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appendingPathComponent("empty-row.csv")
+        try Data("id,price\n1,10\n\n2,20\n".utf8).write(to: source)
+        let service = try CSVInMemoryQueryService(url: source, configuration: .init(
+            columnNames: ["id", "price"], firstRowIsHeader: true, expectedDataRowCount: 3
+        ), libraryURL: try Self.duckDBLibraryURL())
+        defer { Task { await service.close() } }
+        do {
+            _ = try await service.open()
+            XCTFail("A resident table with missing rows must not replace the grid.")
+        } catch let CSVInMemoryQueryError.loadFailed(reason) {
+            XCTAssertTrue(reason.contains("2 data rows"))
+            XCTAssertTrue(reason.contains("file contains 3"))
+        }
+    }
+
+    func testCombinedFilterBudgetIncludesContainsWithoutSelectedValues() async throws {
+        let directory = try Self.makeFixtureDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appendingPathComponent("filters.csv")
+        try Data("1,2,3,4,5\n".utf8).write(to: source)
+        let service = try CSVInMemoryQueryService(url: source, configuration: .init(
+            columnNames: ["a", "b", "c", "d", "e"], expectedDataRowCount: 1
+        ), libraryURL: try Self.duckDBLibraryURL())
+        defer { Task { await service.close() } }
+        let text = String(repeating: "x", count: 1 << 20)
+        let filters = (0..<4).map { ParquetColumnFilter(column: $0, containsText: text) }
+        let result = try await service.page(offset: 0, limit: 1, query: .init(filters: filters))
+        XCTAssertEqual(result.totalRowCount, 0)
+        for extra in [ParquetColumnFilter(column: 4, containsText: "x"),
+                      ParquetColumnFilter(column: 4, selectedValues: [.text("x")])] {
+            do {
+                _ = try await service.page(offset: 0, limit: 1, query: .init(filters: filters + [extra]))
+                XCTFail("Accepted more than 4 MiB of filter text.")
+            } catch CSVInMemoryQueryError.invalidFilter { }
+        }
+    }
+
     func testInspectorFetchesLargerBoundedValuesBySourceRow() async throws {
         let directory = try Self.makeFixtureDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }

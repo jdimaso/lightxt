@@ -4,6 +4,33 @@ import XCTest
 @testable import LighTxt
 
 final class ParquetQueryServiceTests: XCTestCase {
+    func testPivotAggregatesNativeDecimalsAndDistinguishesNullFromEmpty() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".parquet")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let library = try Self.duckDBLibraryURL()
+        let runtime = try DuckDBDynamicAPI(libraryURL: library)
+        let handles = try runtime.openInMemory(options: [])
+        defer { runtime.disconnect(handles.connection); runtime.close(handles.database) }
+        _ = try runtime.execute(connection: handles.connection, sql: """
+            COPY (SELECT k, amount::DECIMAL(22,2) AS amount, flag FROM (VALUES
+                 ('', 9007199254740993.21, 'keep'), ('', 0.02, 'keep'),
+                 (NULL, NULL, 'keep'), ('NULL', 2.00, 'keep'), ('', 8.00, 'ignore')
+            ) AS t(k, amount, flag)) TO $1 (FORMAT parquet)
+            """, bindings: [.text(file.path)])
+        let service = try ParquetQueryService(url: file, libraryURL: library)
+        defer { Task { await service.close() } }
+        let result = try await service.pivot(filters: [.init(column: 2, containsText: "keep")],
+            dimensions: [0], metrics: [.init(operation: .count, field: 0), .init(operation: .sum, field: 1)])
+        XCTAssertEqual(result.recordCount, 4)
+        XCTAssertEqual(result.rows.count, 3)
+        XCTAssertEqual(result.rows.first { $0.dimensions == [""] }?.displayValues, ["2", "9007199254740993.23"])
+        XCTAssertEqual(result.rows.first { $0.dimensions == ["NULL"] }?.values, [0, nil])
+        do {
+            _ = try await service.pivot(filters: [], dimensions: [], metrics: [.init(operation: .sum, field: 0)])
+            XCTFail("Text was accepted as a numeric measure.")
+        } catch is CSVAnalysisError { }
+    }
+
     func testFullAndSparseSortedExportsAcrossNativeChunksKeepLongAndEmbeddedNULValues() async throws {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".parquet")
         defer { try? FileManager.default.removeItem(at: file) }
@@ -716,11 +743,14 @@ final class ParquetQueryServiceTests: XCTestCase {
         })
         await assertInvalidFilter(service, query: tooManySelected)
 
-        let largeContains = String(repeating: "x", count: 900_000)
-        let tooManyFilterBytes = ParquetTableQuery(filters: (0..<5).map { column in
-            ParquetColumnFilter(column: column, containsText: largeContains + String(column))
-        })
-        await assertInvalidFilter(service, query: tooManyFilterBytes)
+        let text = String(repeating: "x", count: 1 << 20)
+        let filters = (0..<4).map { ParquetColumnFilter(column: $0, containsText: text) }
+        let result = try await service.page(offset: 0, limit: 1, query: .init(filters: filters))
+        XCTAssertEqual(result.totalRowCount, 0)
+        for extra in [ParquetColumnFilter(column: 4, containsText: "x"),
+                      ParquetColumnFilter(column: 4, selectedValues: [.text("x")])] {
+            await assertInvalidFilter(service, query: .init(filters: filters + [extra]))
+        }
         await service.close()
     }
 

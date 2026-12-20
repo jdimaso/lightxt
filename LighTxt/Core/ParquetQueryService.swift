@@ -66,6 +66,16 @@ public nonisolated struct ParquetColumn: Sendable, Equatable, Hashable {
             || normalized.hasPrefix("UNION(")
             || normalized.hasSuffix("]")
     }
+
+    var isNumeric: Bool {
+        switch typeName.uppercased() {
+        case "TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT",
+             "UTINYINT", "USMALLINT", "UINTEGER", "UBIGINT", "UHUGEINT", "FLOAT", "DOUBLE":
+            return true
+        default:
+            return typeName.hasPrefix("DECIMAL(") && !isStructured
+        }
+    }
 }
 
 public nonisolated struct ParquetMetadata: Sendable, Equatable {
@@ -158,6 +168,19 @@ public nonisolated struct ParquetTableQuery: Sendable, Equatable, Hashable {
         self.filters = filters.filter { !$0.isEmpty }.sorted { $0.column < $1.column }
         self.sort = sort
         self.projectedColumnIndexes = projectedColumnIndexes
+    }
+
+    var fitsFilterByteBudget: Bool {
+        var remaining = ParquetQueryService.Limits.maximumAggregateFilterBytes
+        for filter in filters {
+            remaining -= filter.containsText.utf8.count
+            if remaining < 0 { return false }
+            for case let .text(value) in filter.selectedValues {
+                remaining -= value.utf8.count
+                if remaining < 0 { return false }
+            }
+        }
+        return true
     }
 
     func projectedColumns(in metadata: ParquetMetadata) throws -> [ParquetColumn] {
@@ -609,6 +632,77 @@ public actor ParquetQueryService: TabularQueryService {
                 connection: connection, sql: statement, bindings: parameters,
                 selectedRows: selectedRows, cancelled: cancelled, consume: consume
             )
+        }
+    }
+
+    /// Group before converting to text so Parquet decimals, big integers, and
+    /// NULLs keep their native DuckDB semantics. Only grouped rows cross the bridge.
+    func pivot(filters: [ParquetColumnFilter], dimensions: [Int], metrics: [PivotMetric]) async throws -> CSVPivotResult {
+        let metadata = try await open()
+        try validate(query: .init(filters: filters), columns: metadata.allColumns)
+        guard dimensions.count <= 2, Set(dimensions).count == dimensions.count,
+              (1...8).contains(metrics.count) else {
+            throw CSVAnalysisError("Choose up to two different dimensions and one to eight metrics.")
+        }
+        let fields = dimensions + metrics.filter { $0.operation != .rows }.map(\.field)
+        for index in fields where !metadata.allColumns.indices.contains(index) {
+            throw ParquetQueryError.invalidColumn(index)
+        }
+        let keys = dimensions.map { internalIdentifier(for: $0) }
+        let measures = try metrics.map { metric -> String in
+            let function: String
+            switch metric.operation {
+            case .rows: return "count(*)"
+            case .count: function = "count"
+            case .sum: function = "sum"
+            case .average: function = "avg"
+            case .min: function = "min"
+            case .max: function = "max"
+            }
+            let column = metadata.allColumns[metric.field]
+            guard metric.operation == .count || column.isNumeric else {
+                throw CSVAnalysisError("Choose a numeric Parquet column for \(metric.operation.rawValue). \(column.name) has type \(column.typeName).")
+            }
+            return "\(function)(\(internalIdentifier(for: metric.field)))"
+        }
+        var bindings: [DuckDBBinding] = [.text(pinnedSource.queryPath)]
+        let predicates = buildWhereClause(filters, columns: metadata.allColumns, bindings: &bindings)
+        let projection = (keys + measures + ["count(*)"]).map { "CAST(\($0) AS VARCHAR)" }.joined(separator: ", ")
+        let group = keys.isEmpty ? "" : "GROUP BY " + keys.joined(separator: ", ")
+        let sql = "SELECT \(projection) \(sourceClause()) \(predicates) \(group) LIMIT 10001"
+        let parameters = bindings
+        return try await performQuery(sql: sql) { runtime, connection, cancelled in
+            var rows: [PivotRow] = []
+            var seen = Set<[String]>()
+            var labelBytes = 0
+            var recordCount: Int64 = 0
+            _ = try runtime.streamRows(connection: connection, sql: sql, bindings: parameters,
+                                       selectedRows: nil, cancelled: cancelled) { _, values in
+                let labels = values.prefix(keys.count).map { value -> String in
+                    guard let value else { return "NULL" }
+                    // A literal label named NULL must remain distinct from SQL NULL.
+                    return value == "NULL" || value == "(empty)" || value.hasPrefix("\\") ? "\\" + value : value
+                }
+                labelBytes += labels.reduce(0) { $0 + $1.utf8.count }
+                guard rows.count < 10_000, labelBytes <= 16 << 20 else {
+                    throw CSVAnalysisError("This pivot exceeds 10,000 groups or 16 MB of labels. Filter the table or choose a dimension with fewer distinct values.")
+                }
+                guard seen.insert(labels).inserted, let countText = values.last ?? nil, let count = Int64(countText) else {
+                    throw CSVAnalysisError("These Parquet groups cannot be represented as distinct labels.")
+                }
+                recordCount += count
+                let totals = Array(values.dropFirst(keys.count).dropLast())
+                let chartValues = totals.map { value -> Double? in
+                    guard let value, let number = Double(value), number.isFinite else { return nil }
+                    return number
+                }
+                rows.append(PivotRow(dimensions: labels, values: chartValues, displayValues: totals))
+            }
+            rows.sort { $0.dimensions.lexicographicallyPrecedes($1.dimensions) { a, b in
+                let order = a.localizedStandardCompare(b)
+                return order == .orderedSame ? a < b : order == .orderedAscending
+            } }
+            return CSVPivotResult(recordCount: recordCount, rows: rows)
         }
     }
 
@@ -1392,7 +1486,9 @@ public actor ParquetQueryService: TabularQueryService {
         guard Set(query.filters.map(\.column)).count == query.filters.count else {
             throw ParquetQueryError.invalidFilter("Each column can have only one filter.")
         }
-        var aggregateBytes = 0
+        guard query.fitsFilterByteBudget else {
+            throw ParquetQueryError.invalidFilter("Combined filter text exceeds the supported size.")
+        }
         var aggregateSelectedValues = 0
         for filter in query.filters {
             guard columns.indices.contains(filter.column) else {
@@ -1405,18 +1501,10 @@ public actor ParquetQueryService: TabularQueryService {
                 throw ParquetQueryError.invalidFilter("Too many values are selected in one column.")
             }
             aggregateSelectedValues += filter.selectedValues.count
-            aggregateBytes += filter.containsText.utf8.count
-            guard aggregateBytes <= Limits.maximumAggregateFilterBytes else {
-                throw ParquetQueryError.invalidFilter("Combined filter text exceeds the supported size.")
-            }
             for value in filter.selectedValues {
                 if case let .text(text) = value,
                    text.utf8.count > limits.maximumFilterValueCharacters {
                     throw ParquetQueryError.invalidFilter("A selected value exceeds the supported length.")
-                }
-                if case let .text(text) = value { aggregateBytes += text.utf8.count }
-                guard aggregateBytes <= Limits.maximumAggregateFilterBytes else {
-                    throw ParquetQueryError.invalidFilter("Combined filter text exceeds the supported size.")
                 }
             }
         }

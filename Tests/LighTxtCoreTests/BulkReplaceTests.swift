@@ -33,6 +33,23 @@ final class BulkReplaceTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: source, encoding: .utf8), "one fish two fish red fish")
     }
 
+    func testWholeWordReplaceAndDenseFileBackedGaps() throws {
+        let (words, _) = try makeTable("xabc abc abc")
+        try words.replaceAll(matching: .literal("abc abc"), with: Data("Y".utf8),
+                             options: SearchOptions(matchesWholeWords: true))
+        XCTAssertEqual(try text(words), "xabc Y")
+
+        let source = String(repeating: "x,", count: 33_000) + String(repeating: "€", count: 30_000) + "x!"
+        let (table, _) = try makeTable(source)
+        try table.insert(utf8: "x👋", at: 65_534)
+        let original = try text(table)
+        let result = try table.replaceAll(matching: .literal("x"), with: Data("y".utf8))
+        XCTAssertEqual(result.replacementCount, 33_002)
+        XCTAssertEqual(try text(table), original.replacingOccurrences(of: "x", with: "y"))
+        XCTAssertTrue(table.undo())
+        XCTAssertEqual(try text(table), original)
+    }
+
     func testRegexCaptureTemplateStreamsCaptureExpansion() throws {
         let (table, _) = try makeTable("Smith, John\nDoe, Jane")
         let result = try table.replaceAll(

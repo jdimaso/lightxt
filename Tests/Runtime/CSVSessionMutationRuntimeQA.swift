@@ -51,6 +51,8 @@ struct CSVSessionMutationRuntimeQA {
         let store = RecoveryStore(rootURL: recoveryRoot)
         try proveFirstEditRecovery(file: nil, store: store)
         try proveFirstEditRecovery(file: directory.appendingPathComponent("saved.txt"), store: store)
+        try proveRecoveryLimits(store: store)
+        try proveCheckpointRescue(in: directory, store: store)
         try proveAutomaticOpenResolution(in: directory)
         try proveConvertedAndSavedReopen(in: directory)
         try proveUntitledExtensionInference()
@@ -127,6 +129,87 @@ struct CSVSessionMutationRuntimeQA {
               actual?.window?.selectionUpperByteOffset == 2,
               actual?.window?.viewportByteOffset == 2 else {
             throw QAError.failed("Shortening edit did not restore a valid caret, viewport and task")
+        }
+    }
+
+    private static func proveRecoveryLimits(store: RecoveryStore) throws {
+        do {
+            let session = LighTxtDocumentSession(memoryOnlyEmptyDocument: ())
+            defer { session.prepareForClose() }
+            let payload = Data(repeating: 66, count: RecoveryJournalConfiguration.default.maximumInsertedBytesPerOperation)
+            try session.editorReplaceBytes(in: 0..<0, with: Data("A".utf8))
+            try session.editorReplaceBytes(in: 1..<1, with: payload)
+            let end = session.byteCount
+            try session.editorReplaceBytes(in: end..<end, with: Data("C".utf8))
+            session.qaFlushRecovery()
+            guard let entry = try store.recoveryCandidates().first else {
+                throw QAError.failed("A maximum-size paste prevented journal creation")
+            }
+            let restored = try store.recover(identifier: entry.identifier)
+            defer { restored.close() }
+            guard try restored.engine.snapshot().materializedData() == Data("A".utf8) + payload + Data("C".utf8) else {
+                throw QAError.failed("Coalescing a maximum-size paste stopped recovery")
+            }
+        }
+
+        let session = LighTxtDocumentSession(memoryOnlyEmptyDocument: ())
+        defer { session.prepareForClose() }
+        try session.editorReplaceBytes(in: 0..<0, with: Data("A".utf8))
+        session.qaFlushRecovery()
+        let query = String(repeating: "x", count: RecoveryJournalConfiguration.default.maximumMetadataUTF8Bytes)
+        session.updateRecoveryMetadata(.init(task: .init(values: ["searchQuery": query, "untitled": "true"])))
+        try session.editorReplaceBytes(in: 1..<1, with: Data("B".utf8))
+        session.qaFlushRecovery()
+        guard let entry = try store.recoveryCandidates().first, entry.resultingByteCount == 2,
+              entry.metadata.task?.values["searchQuery"] == nil,
+              entry.metadata.task?.values["untitled"] == "true" else {
+            throw QAError.failed("An oversized Find query displaced required recovery data")
+        }
+        try session.editorReplaceBytes(in: 2..<2, with: Data("C".utf8))
+        session.updateRecoveryMetadata(.init(
+            window: .init(selectionLowerByteOffset: 3, selectionUpperByteOffset: 3),
+            task: .init(values: ["untitled": "true"])
+        ))
+        session.qaFlushRecovery()
+        let restored = try store.recover(identifier: entry.identifier)
+        defer { restored.close() }
+        guard try text(of: restored.engine) == "ABC", restored.entry.metadata.window?.selectionLowerByteOffset == 3,
+              restored.entry.metadata.window?.selectionUpperByteOffset == 3 else {
+            throw QAError.failed("Recovery did not preserve later edits and caret after clearing Find")
+        }
+    }
+
+    private static func proveCheckpointRescue(in directory: URL, store: RecoveryStore) throws {
+        let url = directory.appendingPathComponent("missing-original.txt")
+        try Data("original".utf8).write(to: url)
+        let journal = try store.createJournal(for: url)
+        let engine = try FileBackedPieceTable(opening: url)
+        try engine.insert(utf8: "!", at: 8)
+        try journal.checkpoint(engine.snapshot(), metadata: .init())
+        try journal.record(.init(byteRange: 9..<9, replacement: Data("?".utf8)))
+        journal.close()
+        try FileManager.default.removeItem(at: url)
+        let restored = try LighTxtDocumentSession(recovering: store.recover(identifier: journal.identifier))
+        defer { restored.prepareForClose() }
+        guard restored.isScratchDocument, restored.needsSaveAsDestination, restored.isEdited,
+              restored.sourceURL == nil, restored.originalSourceURL == nil, restored.engine.documentURL == nil,
+              try text(of: restored.engine) == "original!?" else {
+            throw QAError.failed("Checkpoint rescue did not open an independent untitled document")
+        }
+        try restored.editorReplaceBytes(in: 10..<10, with: Data(".".utf8))
+        restored.qaFlushRecovery()
+        let resumed = try store.recover(identifier: journal.identifier)
+        defer { resumed.close() }
+        guard try text(of: resumed.engine) == "original!?." else {
+            throw QAError.failed("Checkpoint rescue did not journal subsequent edits")
+        }
+        let destination = directory.appendingPathComponent("rescued.txt")
+        try restored.engine.saveAs(destination)
+        restored.adoptSavedURL(destination)
+        guard !restored.needsSaveAsDestination, !restored.isEdited,
+              try String(contentsOf: destination, encoding: .utf8) == "original!?.",
+              !FileManager.default.fileExists(atPath: url.path) else {
+            throw QAError.failed("Save As did not adopt the rescued checkpoint correctly")
         }
     }
 

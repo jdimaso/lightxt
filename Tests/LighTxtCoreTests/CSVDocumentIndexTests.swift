@@ -56,6 +56,33 @@ final class CSVDocumentIndexTests: XCTestCase {
                        ["", "abc", "", "abc"])
     }
 
+    func testProjectionRefinementStopsAtFollowingCheckpoint() throws {
+        let input = Data(String(repeating: "11,222\r\n", count: 262_144).utf8)
+        let recorder = MaximumReadRecorder()
+        let index = try CSVRowIndex(byteCount: Int64(input.count)) { range in
+            recorder.observe(Int64(range.count))
+            return input.subdata(in: Int(range.lowerBound)..<Int(range.upperBound))
+        }
+        _ = try index.scanToEnd()
+        XCTAssertEqual(recorder.maximum, 1 << 20)
+        recorder.reset()
+        let records = (0..<64).map { Int64($0 + 512) }.reversed()
+        let compact = try index.recordLocations(forRecords: Array(records))
+        XCTAssertEqual(compact.map(\.record), Array(records))
+        XCTAssertEqual(recorder.readCount, 1)
+        XCTAssertEqual(recorder.maximum, 8_192)
+
+        let scattered = (0..<64).map { Int64($0 * 1_024 + 1_023) }
+        let locations = try index.recordLocations(forRecords: scattered)
+        XCTAssertEqual(locations.map(\.completeRange), scattered.map { ($0 * 8)..<($0 * 8 + 8) })
+        let byOffset = try index.recordLocations(containingByteOffsets: scattered.map { $0 * 8 + 7 })
+        XCTAssertEqual(byOffset.compactMap { $0 }, locations)
+        XCTAssertEqual(recorder.maximum, 8_192)
+        let crossing = try index.recordLocations(startingAt: 1_023, limit: 2)
+        XCTAssertEqual(crossing.map(\.record), [1_023, 1_024])
+        XCTAssertEqual(recorder.maximum, 16_384)
+    }
+
     func testQuotedNewlinesEscapedQuotesAndCRLFAreSingleRecords() throws {
         let source = Data("name,notes\r\nAlice,\"hello,\nworld\"\r\nBob,\"said \"\"hi\"\"\"\n".utf8)
         let engine = FileBackedPieceTable(empty: .init())
@@ -970,6 +997,51 @@ final class CSVDocumentIndexTests: XCTestCase {
         XCTAssertEqual(try after.utf8String(in: 0..<after.byteCount), "a\n1\nragged\n")
     }
 
+    func testAppendAndDeleteColumnKeepEmptyFinalRecord() throws {
+        for terminator in ["", "\r\n", "\n", "\r"] {
+            let ending = terminator.isEmpty ? "\n" : terminator
+            let empty = terminator.isEmpty ? "\"\"" : terminator
+            for (column, original) in [
+                (0, "attr,name\(ending)small,one\(ending)two,\(terminator)"),
+                (1, "name,attr\(ending)one,small\(ending),two\(terminator)"),
+            ] {
+                let engine = FileBackedPieceTable(empty: .init())
+                try engine.insert(utf8: original, at: 0)
+                let source = try engine.snapshot()
+                try engine.applyCSVColumnMutation(.delete(column: column), snapshot: source,
+                    index: CSVRowIndex(snapshot: source))
+                let output = try engine.snapshot()
+                XCTAssertEqual(try output.utf8String(in: 0..<output.byteCount), "name\(ending)one\(ending)\(empty)")
+                XCTAssertEqual(try CSVRowIndex(snapshot: output).scanToEnd().progress.totalRecordCount, 3)
+                XCTAssertTrue(engine.undo())
+                XCTAssertEqual(try engine.snapshot().utf8String(in: 0..<engine.byteCount), original)
+            }
+            let engine = FileBackedPieceTable(empty: .init())
+            try engine.insert(utf8: "name\(ending)last\(terminator)", at: 0)
+            let source = try engine.snapshot()
+            let insertion = try CSVRowMutationPlanner.insert(values: [""], beforeRecord: 2,
+                snapshot: source, index: CSVRowIndex(snapshot: source))
+            try engine.replaceAtomically(edits: [insertion], replacing: source)
+            let output = try engine.snapshot()
+            XCTAssertEqual(try output.utf8String(in: 0..<output.byteCount), "name\(ending)last\(ending)\(empty)")
+            XCTAssertEqual(try CSVRowIndex(snapshot: output).scanToEnd().progress.totalRecordCount, 3)
+        }
+    }
+
+    func testUTF8MarkerAloneIsNotAnEmptyCSVRow() throws {
+        let engine = FileBackedPieceTable(empty: .init())
+        let bom = Data([0xEF, 0xBB, 0xBF])
+        try engine.insert(bom, at: 0)
+        let snapshot = try engine.snapshot()
+        let index = try CSVRowIndex(snapshot: snapshot)
+        XCTAssertEqual(try index.scanToEnd().progress.totalRecordCount, 0)
+        XCTAssertNil(try index.recordLocation(containingByteOffset: 0))
+        let insertion = try CSVRowMutationPlanner.insert(values: [""], beforeRecord: 0,
+            snapshot: snapshot, index: index)
+        try engine.replaceAtomically(edits: [insertion], replacing: snapshot)
+        XCTAssertEqual(try engine.snapshot().data(in: 0..<engine.byteCount), bom + Data("\"\"".utf8))
+    }
+
     func testRealLargeCSVIndexReleaseQAWhenRequested() throws {
         guard let path = ProcessInfo.processInfo.environment["LIGHTXT_CSV_TARGET"],
               !path.isEmpty else {
@@ -1222,6 +1294,13 @@ private final class MaximumReadRecorder: @unchecked Sendable {
     private let lock = NSLock()
     private var storedMaximum: Int64 = 0
     private var storedReadCount = 0
+
+    func reset() {
+        lock.lock()
+        defer { lock.unlock() }
+        storedMaximum = 0
+        storedReadCount = 0
+    }
 
     var maximum: Int64 {
         lock.lock()

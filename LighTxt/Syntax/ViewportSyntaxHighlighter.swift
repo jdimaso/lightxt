@@ -37,6 +37,7 @@ public enum ViewportSyntaxHighlighter {
             baseOffset: baseByteOffset,
             maximumCount: limits.maximumSpans
         )
+        collector.firstHighlightedByte = limits.firstHighlightedByte
         let endMode: SyntaxLexicalState.Mode
         switch fileType {
         case .plainText, .parquet:

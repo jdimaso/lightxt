@@ -225,6 +225,9 @@ public struct SyntaxFoldResult: Sendable {
 /// cap rather than to the source file's textual representation.
 public struct SyntaxLimits: Hashable, Sendable {
     public var maximumSpans: Int
+    /// Scan the entire input for lexical state, but spend the span budget
+    /// only on tokens reaching this local byte offset or later.
+    var firstHighlightedByte = 0
     public var maximumDiagnostics: Int
     public var maximumFoldRanges: Int
     public var maximumNestingDepth: Int

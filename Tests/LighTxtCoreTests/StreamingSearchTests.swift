@@ -113,6 +113,38 @@ final class StreamingSearchTests: XCTestCase {
         XCTAssertEqual(rangeBeginningInsideWord.matches.map(\.byteRange), [9..<12, 23..<26])
     }
 
+    func testWholeWordRejectedPrefixDoesNotHideNextMatch() throws {
+        let table = try makeTable("xabc abc")
+        try table.insert(utf8: " abc", at: 8)
+        let options = SearchOptions(matchesWholeWords: true)
+        let phrase = SearchPattern.literal("abc abc")
+        let matches = try table.snapshot().allMatches(for: phrase, options: options)
+        XCTAssertEqual(matches.matches.map(\.byteRange), [5..<12])
+        let repeated = try makeTable("abc abc abc").snapshot()
+        XCTAssertEqual(try repeated.allMatches(for: phrase, options: options).matches.map(\.byteRange), [0..<7])
+        let rejectedRight = try makeTable("abc abcX").snapshot()
+        XCTAssertTrue(try rejectedRight.allMatches(for: phrase, options: options).matches.isEmpty)
+    }
+
+    func testRegexCanResumeAtEveryScalarBoundary() throws {
+        for limit in [0, 1 << 20] {
+            let options = SearchOptions(maximumExactRegexDocumentByteCount: limit)
+            for (text, pattern, offset, expected) in [
+                ("a\r\nb\r\n", #"\r"#, Int64(2), Int64(4)..<5),
+                ("e\u{301}!", ".", 1, 1..<3),
+                ("👩‍💻!", ".", 4, 4..<7)
+            ] {
+                let snapshot = try makeTable(text).snapshot()
+                let match = try snapshot.firstMatch(for: .regularExpression(pattern),
+                    in: offset..<snapshot.byteCount, options: options)
+                XCTAssertEqual(match?.byteRange, expected)
+            }
+            let invalid = try makeTable("€!").snapshot()
+            XCTAssertThrowsError(try invalid.firstMatch(for: .regularExpression("."),
+                in: 1..<invalid.byteCount, options: options))
+        }
+    }
+
     func testRegexAcrossChunkAndPieceBoundaryWithCaptures() throws {
         let prefix = String(repeating: "a", count: 4_093)
         let table = try makeTable(prefix + " tail")

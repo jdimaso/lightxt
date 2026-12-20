@@ -9,9 +9,9 @@ final class CSVPivotWindow: NSWindowController, NSWindowDelegate {
     private let model: CSVPivotModel
 
     static func open(beside parent: NSWindow?, title: String, fields: [CSVAnalysisField],
-                     rowCount: Int64? = nil, scan: @escaping CSVAnalysisScan) {
+                     rowCount: Int64? = nil, scan: @escaping CSVAnalysisScan, nativePivot: NativePivotQuery? = nil) {
         guard !fields.isEmpty else { return }
-        let controller = CSVPivotWindow(title: title, fields: fields, rowCount: rowCount, scan: scan)
+        let controller = CSVPivotWindow(title: title, fields: fields, rowCount: rowCount, scan: scan, nativePivot: nativePivot)
         Self.openWindows[ObjectIdentifier(controller)] = controller
         if let parent, let window = controller.window, let screen = parent.screen {
             let available = screen.visibleFrame
@@ -35,8 +35,8 @@ final class CSVPivotWindow: NSWindowController, NSWindowDelegate {
         controller.showWindow(nil)
     }
 
-    private init(title: String, fields: [CSVAnalysisField], rowCount: Int64?, scan: @escaping CSVAnalysisScan) {
-        model = CSVPivotModel(fields: fields, rowCount: rowCount, scan: scan)
+    private init(title: String, fields: [CSVAnalysisField], rowCount: Int64?, scan: @escaping CSVAnalysisScan, nativePivot: NativePivotQuery?) {
+        model = CSVPivotModel(fields: fields, rowCount: rowCount, scan: scan, nativePivot: nativePivot)
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1060, height: 660),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable],
                               backing: .buffered, defer: false)
@@ -61,8 +61,7 @@ final class CSVPivotWindow: NSWindowController, NSWindowDelegate {
 private final class CSVPivotModel: ObservableObject {
     let fields: [CSVAnalysisField]
     let names: [Int: String]
-    private let scan: CSVAnalysisScan
-    private let rowCount: Int64?
+    private let calculate: NativePivotQuery
     @Published var rowField: Int?
     @Published var columnField: Int?
     @Published var metrics: [PivotMetric]
@@ -83,14 +82,15 @@ private final class CSVPivotModel: ObservableObject {
     private var task: Task<Void, Never>?
     private var generation = UUID()
 
-    init(fields: [CSVAnalysisField], rowCount: Int64?, scan: @escaping CSVAnalysisScan) {
+    init(fields: [CSVAnalysisField], rowCount: Int64?, scan: @escaping CSVAnalysisScan, nativePivot: NativePivotQuery?) {
         self.fields = fields
         let duplicates = Set(Dictionary(grouping: fields, by: \.name).filter { $0.value.count > 1 }.keys)
         names = Dictionary(uniqueKeysWithValues: fields.map { field in
             (field.id, duplicates.contains(field.name) ? "\(field.name) [\(field.id + 1)]" : field.name)
         })
-        self.scan = scan
-        self.rowCount = rowCount
+        calculate = nativePivot ?? { dimensions, metrics in
+            try await CSVPivotResult.calculate(dimensions: dimensions, metrics: metrics, scan: scan, knownRowCount: rowCount)
+        }
         rowField = nil
         metrics = [.init(operation: .rows, field: fields[0].id)]
     }
@@ -118,10 +118,10 @@ private final class CSVPivotModel: ObservableObject {
         error = nil
         loading = true
         let id = generation
-        let dimensions = dimensions, metrics = metrics, scan = scan, rowCount = rowCount
+        let dimensions = dimensions, metrics = metrics, calculate = calculate
         task = Task { [weak self] in
             do {
-                let result = try await CSVPivotResult.calculate(dimensions: dimensions, metrics: metrics, scan: scan, knownRowCount: rowCount)
+                let result = try await calculate(dimensions, metrics)
                 guard let self, generation == id, !Task.isCancelled else { return }
                 resultDimensions = dimensions
                 resultMetrics = metrics
@@ -288,7 +288,7 @@ private struct PivotGrid: View {
             let compared = $0.localizedStandardCompare($1)
             return compared == .orderedSame ? $0 < $1 : compared == .orderedAscending
         } : [""]
-        let groups = Dictionary(uniqueKeysWithValues: result.rows.map { ($0.dimensions, $0.values) })
+        let groups = Dictionary(uniqueKeysWithValues: result.rows.map { ($0.dimensions, $0) })
         let rowsPerPage = 40
         let columnsPerPage = max(1, 8 / metrics.count)
         let visibleKeys = Array(columnKeys.dropFirst(columnPage * columnsPerPage).prefix(columnsPerPage))
@@ -320,7 +320,8 @@ private struct PivotGrid: View {
                             ForEach(visibleKeys, id: \.self) { col in
                                 let key = matrix ? [row, col] : dimensions.isEmpty ? [] : [row]
                                 ForEach(metrics.indices, id: \.self) { index in
-                                    Text(groups[key]?[index].map { $0.formatted(.number.precision(.significantDigits(1...10))) } ?? "—")
+                                    Text(groups[key]?.displayValues?[index]
+                                        ?? groups[key]?.values[index].map { $0.formatted(.number.precision(.significantDigits(1...10))) } ?? "—")
                                         .monospacedDigit().gridColumnAlignment(.trailing)
                                 }
                             }

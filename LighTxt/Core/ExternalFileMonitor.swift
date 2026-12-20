@@ -277,6 +277,7 @@ public nonisolated final class ExternalFileMonitor: @unchecked Sendable {
         configuration: Configuration = Configuration(),
         deliveryQueue: DispatchQueue = .main,
         documentIsClean: Bool = true,
+        pinnedState: ExternalFileState? = nil,
         onFailure: FailureHandler? = nil,
         onChange: @escaping ChangeHandler
     ) throws {
@@ -290,7 +291,9 @@ public nonisolated final class ExternalFileMonitor: @unchecked Sendable {
             qos: .utility,
             autoreleaseFrequency: .workItem
         )
-        self.lastObservedState = try ExternalFileState.inspect(at: self.url)
+        // Never silently adopt a replacement that landed between opening the
+        // document and installing its monitor. start() samples the path again.
+        self.lastObservedState = try pinnedState ?? ExternalFileState.inspect(at: self.url)
         self.documentIsCleanStorage = documentIsClean
         stateQueue.setSpecific(key: queueKey, value: 1)
     }

@@ -130,8 +130,8 @@ struct ParquetTableRuntimeQA {
             throw QAError.failed("Initial schema, NULL/empty/literal values, or read-only accessibility is incorrect")
         }
         guard let parquetBar = descendant(of: view, as: CSVAnalysisBar.self),
-              parquetBar.isHidden else {
-            throw QAError.failed("The CSV analysis footer is visible in a raw Parquet document")
+              !parquetBar.isHidden, parquetBar.frame.height > 0 else {
+            throw QAError.failed("The analysis footer is missing from a raw Parquet document")
         }
         try verifyResidentCellSelection(beside: fixtureURL, in: outputDirectory)
         window.makeKeyAndOrderFront(nil)
@@ -745,6 +745,9 @@ struct ParquetTableRuntimeQA {
 
     private static func verifyResidentCellSelection(beside parquetURL: URL, in directory: URL) throws {
         let url = directory.appendingPathComponent("resident-selection.csv")
+        let original = directory.appendingPathComponent("resident-original.csv")
+        let originalData = Data("original".utf8)
+        try originalData.write(to: original)
         let names = ["group", "score", "qty"]
         try """
             group,score,qty
@@ -759,7 +762,8 @@ struct ParquetTableRuntimeQA {
         window.makeKeyAndOrderFront(nil)
         defer { resident.deactivate(); window.close() }
         func loadCSV() {
-            resident.loadCSVInMemory(url: url, delimiter: .comma, firstRowIsHeader: true, columnNames: names)
+            resident.loadCSVInMemory(url: url, delimiter: .comma, firstRowIsHeader: true,
+                                     columnNames: names, expectedDataRowCount: 5, originalURL: original)
         }
         loadCSV()
         try wait(until: { resident.qaIsReady }, failure: "Resident CSV did not load")
@@ -794,6 +798,16 @@ struct ParquetTableRuntimeQA {
                         "Min \(format(205.02))", "Max \(format(7_558.33))"]
         try wait(until: { applicationTextValues().contains { label in expected.allSatisfy(label.contains) } },
                  failure: "Resident CSV statistics did not use the sorted, filtered cell rectangle")
+        func checkCopy(_ expected: String, headers: Bool = false) throws {
+            var copy: Result<String, Error>?
+            Task {
+                do { copy = .success(try await bar.selectedText(includingHeaders: headers)) }
+                catch { copy = .failure(error) }
+            }
+            try wait(until: { copy != nil }, failure: "Selection copy did not complete")
+            guard try copy?.get() == expected else { throw QAError.failed("Copied the wrong displayed cells") }
+        }
+        try checkCopy("score\tqty\n$7,558.33\t$2,588.50\n$468.62\t$205.02", headers: true)
         table.mouseDown(with: try mouse(.leftMouseDown, column: 0, row: 0))
         table.mouseUp(with: try mouse(.leftMouseUp, column: 0, row: 0))
         table.mouseDown(with: try mouse(.leftMouseDown, column: 0, row: 2, flags: .command))
@@ -802,9 +816,14 @@ struct ParquetTableRuntimeQA {
             $0.contains("Cells 6") && $0.contains("Numeric 4") && $0.contains("Sum " + format(10_160.83))
         } }, failure: "Resident CSV gutter statistics included an intervening displayed row")
         guard let source = try bar.source?(true) else { throw QAError.failed("Resident PivotViz source missing") }
+        resident.qaExportVisibleColumns(to: original)
+        guard source.originalURL == original.standardizedFileURL, resident.qaStatusIsError,
+              try Data(contentsOf: original) == originalData else {
+            throw QAError.failed("Resident export did not protect the original file behind a decoded source")
+        }
         resident.load(url: parquetURL)
         try wait(until: { resident.qaIsReady }, failure: "Raw Parquet did not reopen")
-        guard bar.isHidden else { throw QAError.failed("Raw Parquet retained the CSV analysis footer") }
+        guard !bar.isHidden else { throw QAError.failed("Raw Parquet lost its analysis footer") }
         table.deselectAll(nil)
         table.selectAll(nil)
         guard table.numberOfRows > 0, table.selectedRowIndexes == IndexSet(integersIn: 0..<table.numberOfRows) else {
@@ -822,8 +841,30 @@ struct ParquetTableRuntimeQA {
               abs(value - 8_036.95) < 0.000001 else {
             throw QAError.failed("PivotViz lost its filtered data after the source grid switched files")
         }
+        resident.qaApplyContainsFilter(column: 1, value: "same")
+        try wait(until: { resident.qaIsReady && resident.qaRowCount == 6 }, failure: "Parquet filter failed")
+        table.mouseDown(with: try mouse(.leftMouseDown, column: 1, row: 0))
+        table.mouseDragged(with: try mouse(.leftMouseDragged, column: 1, row: 1))
+        table.mouseUp(with: try mouse(.leftMouseUp, column: 1, row: 1))
+        try wait(until: { applicationTextValues().contains {
+            $0.contains("Cells 2") && $0.contains("Numeric 2") && $0.contains("Sum 3")
+        } }, failure: "Parquet range statistics did not match the selected rows")
+        try checkCopy("1\n2")
+        guard let nativePivot = try bar.source?(true).nativePivot else {
+            throw QAError.failed("Native Parquet PivotViz query missing")
+        }
         loadCSV()
         try wait(until: { resident.qaIsReady }, failure: "Resident CSV did not reopen")
+        detachedResult = nil
+        Task {
+            do { detachedResult = .success(try await nativePivot([1], [.init(operation: .sum, field: 0)])) }
+            catch { detachedResult = .failure(error) }
+        }
+        try wait(until: { detachedResult != nil }, failure: "Detached Parquet PivotViz query did not finish")
+        guard let native = try detachedResult?.get(), native.recordCount == 6,
+              native.rows.first?.values == [27] else {
+            throw QAError.failed("Parquet PivotViz lost its filtered data after the grid switched files")
+        }
         guard !bar.isHidden else { throw QAError.failed("Reopened resident CSV lost its analysis footer") }
         table.mouseDown(with: try mouse(.leftMouseDown, column: 2, row: 0))
         table.mouseUp(with: try mouse(.leftMouseUp, column: 2, row: 0))

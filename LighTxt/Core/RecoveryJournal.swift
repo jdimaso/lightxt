@@ -2,8 +2,8 @@ import Darwin
 import Foundation
 
 /// A stable, codable copy of the file identity used by the byte-backed engine.
-/// Recovery is permitted only while every field still matches the selected base
-/// file, so the journal never replays offsets against foreign bytes.
+/// Delta replay requires every field to match the selected base. A verified
+/// full checkpoint can instead supply all bytes for an untitled recovery.
 public nonisolated struct RecoveryBaseFingerprint: Codable, Equatable, Sendable {
     public let device: UInt64
     public let inode: UInt64
@@ -121,6 +121,16 @@ public nonisolated struct RecoveryPendingEdit: Equatable, Sendable {
 }
 
 extension RecoveryMetadata {
+    /// A large Find query is optional UI state. Keep the caret and edit bytes
+    /// recoverable even if restoring the query would exhaust the metadata budget.
+    func omittingOversizedSearchQuery() -> RecoveryMetadata {
+        guard task?.values["searchQuery"] != nil,
+              !RecoveryValidation.fitsStringBudget(self, configuration: .default) else { return self }
+        var result = self
+        result.task?.values.removeValue(forKey: "searchQuery")
+        return result
+    }
+
     /// The editor may deliver a selection from before a deletion or undo.
     func clampingOffsets(to byteCount: Int64) -> RecoveryMetadata {
         var result = self
@@ -233,6 +243,9 @@ public nonisolated struct RecoveryEntry: Equatable, Sendable {
     public let insertedByteCount: Int64
     public let resultingByteCount: Int64
     public let metadata: RecoveryMetadata
+    /// This entry can be restored from a full checkpoint without the original
+    /// file, but the old pathname must never be adopted as a save destination.
+    public fileprivate(set) var requiresUntitledRecovery = false
 }
 
 public nonisolated enum RecoveryEntryAvailability: Equatable, Sendable {
@@ -674,9 +687,8 @@ public nonisolated final class RecoveredDocument: @unchecked Sendable {
     }
 }
 
-/// Directory-level recovery API. It never copies a base document: discovery
-/// compares metadata, and replay opens the existing file through the same
-/// descriptor-backed piece table used by the editor.
+/// Discovery checks metadata. Replay uses the editor's descriptor-backed
+/// piece table with the original base or a complete recovery checkpoint.
 public nonisolated struct RecoveryStore: Sendable {
     public let rootURL: URL
     public let configuration: RecoveryJournalConfiguration
@@ -913,9 +925,11 @@ public nonisolated struct RecoveryStore: Sendable {
                     configuration: configuration
                 )
                 let availability = RecoveryBaseResolver.availability(of: manifest)
+                var entry = manifest.entry
+                entry.requiresUntitledRecovery = availability != .recoverable && manifest.checkpoint != nil
                 return RecoveryEntryInspection(
                     identifier: identifier,
-                    entry: manifest.entry,
+                    entry: entry,
                     availability: availability
                 )
             } catch {
@@ -936,11 +950,13 @@ public nonisolated struct RecoveryStore: Sendable {
 
     public func recoveryCandidates() throws -> [RecoveryEntry] {
         try inspectEntries().compactMap { inspection in
-            inspection.availability == .recoverable ? inspection.entry : nil
+            guard let entry = inspection.entry,
+                  inspection.availability == .recoverable || entry.requiresUntitledRecovery else { return nil }
+            return entry
         }
     }
 
-    public func recover(identifier: UUID) throws -> RecoveredDocument {
+    public func recover(identifier: UUID, asUntitled: Bool = false) throws -> RecoveredDocument {
         let directory = rootURL.appendingPathComponent(identifier.uuidString, isDirectory: true)
         guard FileManager.default.fileExists(atPath: directory.path) else {
             throw RecoveryJournalError.entryNotFound
@@ -950,13 +966,22 @@ public nonisolated struct RecoveryStore: Sendable {
             expectedIdentifier: identifier,
             configuration: configuration
         )
-        let resolution = try RecoveryBaseResolver.resolveAndValidate(manifest)
+        // A checkpoint contains the entire revision. All later operations are
+        // relative to it. Delta-only journals still require the exact original.
+        let resolution: RecoveryBaseResolver.Resolution?
+        if manifest.checkpoint != nil {
+            resolution = asUntitled ? nil : try? RecoveryBaseResolver.resolveAndValidate(manifest)
+        } else {
+            guard !asUntitled else { throw RecoveryJournalError.invalidBaseFile }
+            resolution = try RecoveryBaseResolver.resolveAndValidate(manifest)
+        }
         var keepScope = false
         defer {
-            if !keepScope { resolution.scope?.stop() }
+            if !keepScope { resolution?.scope?.stop() }
         }
 
-        let engine = try FileBackedPieceTable(opening: resolution.url)
+        let engine = try resolution.map { try FileBackedPieceTable(opening: $0.url) }
+            ?? FileBackedPieceTable(empty: .init())
         do {
             if let checkpoint = manifest.checkpoint {
                 let url = RecoveryCheckpoint.url(for: checkpoint.identifier, in: directory)
@@ -964,7 +989,7 @@ public nonisolated struct RecoveryStore: Sendable {
                 guard checkpoint.fingerprint.matches(mapping.fingerprint) else {
                     throw RecoveryJournalError.damagedBlob
                 }
-                try engine.installBulkRewrite(mapping, replacing: engine.snapshot())
+                try engine.installBulkRewrite(mapping, replacing: engine.snapshot(), recordUndo: resolution != nil)
             }
             try RecoveryReplay.apply(
                 manifest: manifest,
@@ -972,10 +997,11 @@ public nonisolated struct RecoveryStore: Sendable {
                 to: engine,
                 configuration: configuration
             )
-            guard let finalFingerprint = try FileFingerprint.atPath(
-                resolution.url.standardizedFileURL.resolvingSymlinksInPath().path
-            ), manifest.baseFingerprint.matches(finalFingerprint) else {
-                throw RecoveryJournalError.baseFileChanged
+            if let resolution {
+                guard let finalFingerprint = try FileFingerprint.atPath(resolution.url.path),
+                      manifest.baseFingerprint.matches(finalFingerprint) else {
+                    throw RecoveryJournalError.baseFileChanged
+                }
             }
         } catch {
             engine.close()
@@ -988,11 +1014,13 @@ public nonisolated struct RecoveryStore: Sendable {
             configuration: configuration,
             manifest: manifest
         )
+        var entry = manifest.entry
+        entry.requiresUntitledRecovery = resolution == nil
         return RecoveredDocument(
-            entry: manifest.entry,
+            entry: entry,
             engine: engine,
             journal: journal,
-            scope: resolution.scope
+            scope: resolution?.scope
         )
     }
 
@@ -1202,10 +1230,16 @@ private nonisolated enum RecoveryValidation {
             }
         }
 
-        let taskValues = metadata.task?.values ?? [:]
-        guard taskValues.count <= configuration.maximumMetadataValueCount else {
+        guard fitsStringBudget(metadata, configuration: configuration) else {
             throw RecoveryJournalError.metadataLimitExceeded
         }
+    }
+
+    static func fitsStringBudget(
+        _ metadata: RecoveryMetadata,
+        configuration: RecoveryJournalConfiguration
+    ) -> Bool {
+        guard (metadata.task?.values.count ?? 0) <= configuration.maximumMetadataValueCount else { return false }
         var strings: [String] = []
         if let mode = metadata.window?.presentationMode { strings.append(mode) }
         if let task = metadata.task {
@@ -1222,10 +1256,11 @@ private nonisolated enum RecoveryValidation {
             let next = byteCount.addingReportingOverflow(string.utf8.count)
             guard !next.overflow,
                   next.partialValue <= configuration.maximumMetadataUTF8Bytes else {
-                throw RecoveryJournalError.metadataLimitExceeded
+                return false
             }
             byteCount = next.partialValue
         }
+        return true
     }
 }
 

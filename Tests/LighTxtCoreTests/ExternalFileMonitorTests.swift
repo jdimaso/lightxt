@@ -363,6 +363,38 @@ final class ExternalFileMonitorTests: XCTestCase {
         XCTAssertEqual(monitor.baselineState, current)
     }
 
+    func testTextMonitorPreservesPinnedStateAtOpenAndSave() throws {
+        let url = try makeFile(named: "follow.txt", contents: Data("A".utf8))
+        let engine = try FileBackedPieceTable(opening: url)
+        let initial = try XCTUnwrap(engine.pinnedFileState)
+        XCTAssertEqual(initial, try ExternalFileState.inspect(at: url))
+        try Data("B".utf8).write(to: url, options: .atomic)
+        let first = expectation(description: "replacement before monitor installation")
+        let second = expectation(description: "replacement after save before acknowledgement")
+        let recorder = ChangeRecorder()
+        let monitor = try ExternalFileMonitor(
+            url: url,
+            configuration: .init(coalescingInterval: 0.02, pollingInterval: 5, observationMode: .pollingOnly),
+            pinnedState: initial
+        ) { change in
+            if recorder.append(change) == 1 { first.fulfill() } else { second.fulfill() }
+        }
+        monitor.start()
+        defer { monitor.stop() }
+        wait(for: [first], timeout: 1.5)
+        let reloaded = try FileBackedPieceTable(opening: url)
+        XCTAssertTrue(try monitor.acknowledgeCurrentFileState(matching: reloaded.pinnedFileState))
+        try reloaded.insert(utf8: "!", at: 1)
+        try reloaded.save()
+        let saved = try XCTUnwrap(reloaded.pinnedFileState)
+        XCTAssertEqual(saved, try ExternalFileState.inspect(at: url))
+        try Data("C".utf8).write(to: url, options: .atomic)
+        XCTAssertFalse(try monitor.acknowledgeCurrentFileState(matching: saved))
+        wait(for: [second], timeout: 1.5)
+        XCTAssertEqual(recorder.values.last?.current, try ExternalFileState.inspect(at: url))
+        XCTAssertEqual(try reloaded.snapshot().materializedData(), Data("B!".utf8))
+    }
+
     private func makeFile(named name: String, contents: Data) throws -> URL {
         let url = temporaryDirectory.appendingPathComponent(name)
         try contents.write(to: url)

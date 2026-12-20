@@ -55,6 +55,7 @@ public nonisolated struct JSONStructureNodePreview: Sendable, Equatable {
     public let value: String
     public let keyWasTruncated: Bool
     public let valueWasTruncated: Bool
+    let webLinks: [JSONWebLink]
 }
 
 /// Bounded text prepared for a pasteboard operation. JSON copying deliberately
@@ -482,12 +483,6 @@ private nonisolated final class JSONContainerRecordStore: @unchecked Sendable {
         return memory == nil
             ? 0
             : Int64(touchedMemoryPages.lazy.filter { $0 }.count) * Int64(pageByteCount)
-    }
-
-    var hasDiskOverflow: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return isFinished && memoryByteCapacity == 0 || !diskPages.isEmpty
     }
 
     /// Makes the anonymous prefix recoverable from the existing unlinked file,
@@ -1317,12 +1312,35 @@ public nonisolated final class JSONStructureIndex: @unchecked Sendable {
             value = String(decoding: data, as: UTF8.self)
             valueWasTruncated = readCount < length
         }
+        // A visible URL may extend beyond the preview. Resolve it from the
+        // pinned revision on the page worker, never from a clipped label.
+        var webLinks: [JSONWebLink] = []
+        if node.kind == .string, node.isComplete, !node.containsErrors, value.contains("://") {
+            if !valueWasTruncated {
+                webLinks = JSONWebLink.links(in: value)
+            } else if node.byteRange.count <= 64 << 10 {
+                let bytes = try state.source.data(in: node.byteRange)
+                if let full = try? JSONDecoder().decode(String.self, from: bytes) {
+                    webLinks = JSONWebLink.links(in: full).filter { $0.range.location < value.utf16.count }
+                }
+            }
+        }
         return JSONStructureNodePreview(
             key: keyResult?.0,
             value: value,
             keyWasTruncated: keyResult?.1 ?? false,
-            valueWasTruncated: valueWasTruncated
+            valueWasTruncated: valueWasTruncated,
+            webLinks: webLinks
         )
+    }
+
+    /// Pin only the source for the selected revision. A rebuild can then
+    /// release the old index and cursors while an export is still running.
+    func sourceForExport(of node: JSONStructureNode) throws -> any JSONStructureSource {
+        guard node.indexIdentifier == identifier else {
+            throw JSONStructureIndexError.nodeBelongsToDifferentIndex
+        }
+        return try capturedOpenState().source
     }
 
     /// Returns either a decoded scalar value or the raw JSON for one object or
@@ -2147,6 +2165,78 @@ private nonisolated struct JSONStringLexeme {
     var nextContinuationMinimum: UInt8 = 0x80
     var nextContinuationMaximum: UInt8 = 0xbf
     var invalid = false
+
+    var canSkipASCII: Bool {
+        !afterBackslash && unicodeDigitsRemaining == 0 && utf8ContinuationRemaining == 0
+    }
+
+    /// Both the diagnostic pass and lazy paging need identical escape and UTF-8
+    /// boundaries. A closing quote ends the token even after a truncated escape.
+    @inline(__always)
+    mutating func consume(
+        _ byte: UInt8,
+        report: (JSONStructureDiagnosticKind) throws -> Void
+    ) rethrows -> Bool {
+        if unicodeDigitsRemaining > 0 {
+            unicodeDigitsRemaining -= 1
+            if isJSONHex(byte) { return false }
+            invalid = true
+            try report(.malformedStringEscape)
+            // Keep the diagnostic for each bad hex digit, but never consume
+            // a following quote or escape as part of a broken hex sequence.
+            if byte != 0x22 && byte != 0x5c { return false }
+            unicodeDigitsRemaining = 0
+        } else if afterBackslash {
+            afterBackslash = false
+            switch byte {
+            case 0x75: unicodeDigitsRemaining = 4
+            case 0x22, 0x5c, 0x2f, 0x62, 0x66, 0x6e, 0x72, 0x74: break
+            default:
+                invalid = true
+                try report(.malformedStringEscape)
+            }
+            return false
+        } else if utf8ContinuationRemaining > 0 {
+            let valid = byte >= nextContinuationMinimum && byte <= nextContinuationMaximum
+            nextContinuationMinimum = 0x80
+            nextContinuationMaximum = 0xbf
+            if valid {
+                utf8ContinuationRemaining -= 1
+                return false
+            }
+            invalid = true
+            utf8ContinuationRemaining = 0
+            try report(.invalidUTF8)
+        }
+
+        switch byte {
+        case 0x22: return true
+        case 0x5c: afterBackslash = true
+        case 0x00...0x1f:
+            invalid = true
+            try report(.unescapedControlCharacter)
+        case 0x20...0x7f: break
+        case 0xc2...0xdf: utf8ContinuationRemaining = 1
+        case 0xe0:
+            utf8ContinuationRemaining = 2
+            nextContinuationMinimum = 0xa0
+        case 0xe1...0xec, 0xee...0xef: utf8ContinuationRemaining = 2
+        case 0xed:
+            utf8ContinuationRemaining = 2
+            nextContinuationMaximum = 0x9f
+        case 0xf0:
+            utf8ContinuationRemaining = 3
+            nextContinuationMinimum = 0x90
+        case 0xf1...0xf3: utf8ContinuationRemaining = 3
+        case 0xf4:
+            utf8ContinuationRemaining = 3
+            nextContinuationMaximum = 0x8f
+        default:
+            invalid = true
+            try report(.invalidUTF8)
+        }
+        return false
+    }
 }
 
 private nonisolated enum JSONLexMode {
@@ -2285,19 +2375,8 @@ private nonisolated struct JSONStreamingStructureParser {
         guard let base = bytes.baseAddress else { return }
         var index = 0
         while index < bytes.count {
-            if case let .string(token) = lexMode,
-               !token.afterBackslash,
-               token.unicodeDigitsRemaining == 0,
-               token.utf8ContinuationRemaining == 0 {
-                var end = index
-                while end + MemoryLayout<UInt64>.size <= bytes.count {
-                    let word = base.loadUnaligned(fromByteOffset: end, as: UInt64.self)
-                    if jsonStringWordContainsSpecialByte(word) { break }
-                    end += MemoryLayout<UInt64>.size
-                }
-                while end < bytes.count, isOrdinaryJSONStringASCIIByte(base.load(fromByteOffset: end, as: UInt8.self)) {
-                    end += 1
-                }
+            if case let .string(token) = lexMode, token.canSkipASCII {
+                let end = endOfOrdinaryJSONStringBytes(bytes, from: index)
                 if end > index {
                     offset += Int64(end - index)
                     index = end
@@ -2350,71 +2429,13 @@ private nonisolated struct JSONStreamingStructureParser {
                     lexMode = .bare(token)
                 }
             case var .string(token):
-                if token.unicodeDigitsRemaining > 0 {
-                    if !isJSONHex(byte) {
-                        token.invalid = true
-                        try addDiagnostic(.malformedStringEscape, range: offset..<(offset + 1))
-                    }
-                    token.unicodeDigitsRemaining -= 1
-                    lexMode = .string(token)
-                } else if token.afterBackslash {
-                    token.afterBackslash = false
-                    if byte == 0x75 {
-                        token.unicodeDigitsRemaining = 4
-                    } else if ![0x22, 0x5c, 0x2f, 0x62, 0x66, 0x6e, 0x72, 0x74].contains(byte) {
-                        token.invalid = true
-                        try addDiagnostic(.malformedStringEscape, range: offset..<(offset + 1))
-                    }
-                    lexMode = .string(token)
-                } else if token.utf8ContinuationRemaining > 0 {
-                    if byte < token.nextContinuationMinimum || byte > token.nextContinuationMaximum {
-                        token.invalid = true
-                        token.utf8ContinuationRemaining = 0
-                        try addDiagnostic(.invalidUTF8, range: offset..<(offset + 1))
-                        lexMode = .string(token)
-                        shouldReprocess = true
-                    } else {
-                        token.utf8ContinuationRemaining -= 1
-                        token.nextContinuationMinimum = 0x80
-                        token.nextContinuationMaximum = 0xbf
-                        lexMode = .string(token)
-                    }
-                } else if byte == 0x22 {
+                let closed = try token.consume(byte) { kind in
+                    try addDiagnostic(kind, range: offset..<(offset + 1))
+                }
+                if closed {
                     try finishString(token, end: offset + 1, complete: true)
                     lexMode = .normal
-                } else if byte == 0x5c {
-                    token.afterBackslash = true
-                    lexMode = .string(token)
-                } else if byte < 0x20 {
-                    token.invalid = true
-                    try addDiagnostic(.unescapedControlCharacter, range: offset..<(offset + 1))
-                    lexMode = .string(token)
-                } else if byte < 0x80 {
-                    lexMode = .string(token)
                 } else {
-                    switch byte {
-                    case 0xc2...0xdf:
-                        token.utf8ContinuationRemaining = 1
-                    case 0xe0:
-                        token.utf8ContinuationRemaining = 2
-                        token.nextContinuationMinimum = 0xa0
-                    case 0xe1...0xec, 0xee...0xef:
-                        token.utf8ContinuationRemaining = 2
-                    case 0xed:
-                        token.utf8ContinuationRemaining = 2
-                        token.nextContinuationMaximum = 0x9f
-                    case 0xf0:
-                        token.utf8ContinuationRemaining = 3
-                        token.nextContinuationMinimum = 0x90
-                    case 0xf1...0xf3:
-                        token.utf8ContinuationRemaining = 3
-                    case 0xf4:
-                        token.utf8ContinuationRemaining = 3
-                        token.nextContinuationMaximum = 0x8f
-                    default:
-                        token.invalid = true
-                        try addDiagnostic(.invalidUTF8, range: offset..<(offset + 1))
-                    }
                     lexMode = .string(token)
                 }
             }
@@ -2748,6 +2769,23 @@ private nonisolated func jsonStringWordContainsSpecialByte(_ word: UInt64) -> Bo
 }
 
 @inline(__always)
+private nonisolated func endOfOrdinaryJSONStringBytes(
+    _ bytes: UnsafeRawBufferPointer,
+    from start: Int
+) -> Int {
+    var end = start
+    while end + MemoryLayout<UInt64>.size <= bytes.count {
+        let word = bytes.loadUnaligned(fromByteOffset: end, as: UInt64.self)
+        if jsonStringWordContainsSpecialByte(word) { break }
+        end += MemoryLayout<UInt64>.size
+    }
+    while end < bytes.count, isOrdinaryJSONStringASCIIByte(bytes[end]) {
+        end += 1
+    }
+    return end
+}
+
+@inline(__always)
 private nonisolated func isJSONTokenDelimiter(_ byte: UInt8) -> Bool {
     isJSONWhitespace(byte)
         || byte == 0x2c || byte == 0x3a
@@ -2775,7 +2813,7 @@ private nonisolated struct JSONBoundedByteReader {
         self.chunkByteCount = Int64(chunkByteCount)
     }
 
-    mutating func byte(at offset: Int64) throws -> UInt8 {
+    private mutating func loadWindow(at offset: Int64) throws {
         guard offset >= 0, offset < source.byteCount else {
             throw LighTxtCoreError.invalidByteRange(
                 requested: offset..<offset,
@@ -2789,7 +2827,37 @@ private nonisolated struct JSONBoundedByteReader {
             let end = min(source.byteCount, windowStart + chunkByteCount)
             window = try source.data(in: windowStart..<end)
         }
+    }
+
+    mutating func byte(at offset: Int64) throws -> UInt8 {
+        try loadWindow(at: offset)
         return window[Int(offset - windowStart)]
+    }
+
+    /// A page can contain a single string many megabytes long. Walk one bounded
+    /// slice at a time, retaining only the lexeme state between reader windows.
+    mutating func scanStringChunk(
+        from offset: Int64,
+        until limit: Int64,
+        token: inout JSONStringLexeme
+    ) throws -> (count: Int64, closed: Bool) {
+        try loadWindow(at: offset)
+        let start = Int(offset - windowStart)
+        let count = min(window.count - start, Int(limit - offset), 64 << 10)
+        return window.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            let bytes = UnsafeRawBufferPointer(rebasing: raw[start..<(start + count)])
+            var index = 0
+            while index < bytes.count {
+                if token.canSkipASCII {
+                    index = endOfOrdinaryJSONStringBytes(bytes, from: index)
+                    if index == bytes.count { break }
+                }
+                let closed = token.consume(bytes[index]) { _ in }
+                index += 1
+                if closed { return (Int64(index), true) }
+            }
+            return (Int64(index), false)
+        }
     }
 }
 
@@ -2868,10 +2936,9 @@ private nonisolated struct JSONLazyChildrenScanner {
                     // an invalid row without trapping the outline pager.
                     let invalidStart = position
                     try scanBareValue()
-                    let invalidEnd = max(invalidStart + 1, position)
                     nodes.append(makePrimitiveNode(
                         kind: .invalid,
-                        range: invalidStart..<min(contentEnd, invalidEnd),
+                        range: invalidStart..<position,
                         keyRange: nil,
                         containsErrors: true
                     ))
@@ -2879,8 +2946,8 @@ private nonisolated struct JSONLazyChildrenScanner {
                     continue
                 }
                 let keyStart = position
-                let keyEnd = try scanString()
-                keyRange = keyStart..<keyEnd
+                try scanString()
+                keyRange = keyStart..<position
                 try skipWhitespace()
                 if position < contentEnd, try reader.byte(at: position) == 0x3a {
                     try advance()
@@ -2898,20 +2965,18 @@ private nonisolated struct JSONLazyChildrenScanner {
                 position = min(contentEnd, max(position + 1, record.end))
                 try didAdvance(by: max(1, record.end - valueStart))
             } else if byte == 0x22 {
-                let end = try scanString()
+                let valid = try scanString()
                 node = makePrimitiveNode(
-                    kind: .string,
-                    range: valueStart..<end,
+                    kind: valid ? .string : .invalid,
+                    range: valueStart..<position,
                     keyRange: keyRange,
-                    containsErrors: end >= contentEnd && (try? reader.byte(at: max(valueStart, end - 1))) != 0x22
+                    containsErrors: !valid
                 )
             } else {
-                let kind = primitiveKind(firstByte: byte)
-                try scanBareValue()
-                let end = max(valueStart + 1, position)
+                let kind = try scanBareValue()
                 node = makePrimitiveNode(
                     kind: kind,
-                    range: valueStart..<min(contentEnd, end),
+                    range: valueStart..<position,
                     keyRange: keyRange,
                     containsErrors: kind == .invalid
                 )
@@ -2951,34 +3016,34 @@ private nonisolated struct JSONLazyChildrenScanner {
     }
 
     @discardableResult
-    private mutating func scanString() throws -> Int64 {
-        guard position < contentEnd, try reader.byte(at: position) == 0x22 else {
-            return position
-        }
-        try advance()
-        var escaped = false
+    private mutating func scanString() throws -> Bool {
+        var token = JSONStringLexeme(start: position)
+        try advance() // Opening quote.
         while position < contentEnd {
-            let byte = try reader.byte(at: position)
-            try advance()
-            if escaped {
-                escaped = false
-            } else if byte == 0x5c {
-                escaped = true
-            } else if byte == 0x22 {
-                break
-            }
+            let chunk = try reader.scanStringChunk(from: position, until: contentEnd, token: &token)
+            position += chunk.count
+            try didAdvance(by: chunk.count)
+            if chunk.closed { return !token.invalid }
         }
-        return position
+        return false
     }
 
-    private mutating func scanBareValue() throws {
+    @discardableResult
+    private mutating func scanBareValue() throws -> JSONStructureNodeKind {
+        let first = try reader.byte(at: position)
+        // A clean container has already passed the complete grammar check.
+        // For damaged spans use the parser's number and literal rules, even
+        // when the caller elected not to retain diagnostics on disk.
+        var token = parent.containsErrors ? JSONBareLexeme(start: position, firstByte: first) : nil
+        try advance()
         while position < contentEnd {
             let byte = try reader.byte(at: position)
-            if isJSONWhitespace(byte) || byte == 0x2c || byte == 0x5d || byte == 0x7d {
-                return
-            }
+            if isJSONTokenDelimiter(byte) { break }
+            token?.consume(byte)
             try advance()
         }
+        if let token { return token.isValid ? token.kind : .invalid }
+        return primitiveKind(firstByte: first)
     }
 
     private mutating func advance() throws {

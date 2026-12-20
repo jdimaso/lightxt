@@ -177,7 +177,7 @@ nonisolated final class CSVParquetExportOperation: @unchecked Sendable {
 
         do {
             try throwIfCancelled()
-            try writer.finish()
+            try writer.finish(isCancelled: { self.isCancelled })
             try throwIfCancelled()
             try convert(expectedRows: expectedRows)
             try throwIfCancelled()
@@ -453,6 +453,7 @@ nonisolated final class CSVParquetExportOperation: @unchecked Sendable {
 private nonisolated final class NormalizedCSVStageWriter: @unchecked Sendable {
     private let url: URL
     private var descriptor: Int32
+    private let output: BufferedExportWriter
 
     init(url: URL) throws {
         self.url = url
@@ -460,6 +461,7 @@ private nonisolated final class NormalizedCSVStageWriter: @unchecked Sendable {
         guard descriptor >= 0 else {
             throw LighTxtCoreError.io(operation: "create Parquet staging data", path: url.path, code: errno)
         }
+        output = BufferedExportWriter(descriptor: descriptor, path: url.path)
     }
 
     deinit { cancel() }
@@ -537,8 +539,9 @@ private nonisolated final class NormalizedCSVStageWriter: @unchecked Sendable {
         try writeByte(0x0A, isCancelled: isCancelled)
     }
 
-    func finish() throws {
+    func finish(isCancelled: () -> Bool) throws {
         guard descriptor >= 0 else { return }
+        try output.flush(isCancelled: isCancelled)
         if fsync(descriptor) != 0 {
             throw LighTxtCoreError.io(operation: "synchronize Parquet staging data", path: url.path, code: errno)
         }
@@ -556,33 +559,11 @@ private nonisolated final class NormalizedCSVStageWriter: @unchecked Sendable {
     }
 
     private func writeByte(_ byte: UInt8, isCancelled: () -> Bool) throws {
-        var value = byte
-        try withUnsafeBytes(of: &value) { bytes in
-            try write(bytes, isCancelled: isCancelled)
-        }
+        try output.writeByte(byte, isCancelled: isCancelled)
     }
 
     private func write(_ data: Data, isCancelled: () -> Bool) throws {
-        try data.withUnsafeBytes { bytes in
-            try write(bytes, isCancelled: isCancelled)
-        }
-    }
-
-    private func write(_ bytes: UnsafeRawBufferPointer, isCancelled: () -> Bool) throws {
-        guard let base = bytes.baseAddress else { return }
-        var offset = 0
-        while offset < bytes.count {
-            if isCancelled() { throw CancellationError() }
-            let result = Darwin.write(descriptor, base.advanced(by: offset), bytes.count - offset)
-            if result < 0 {
-                if errno == EINTR { continue }
-                throw LighTxtCoreError.io(operation: "write Parquet staging data", path: url.path, code: errno)
-            }
-            guard result > 0 else {
-                throw LighTxtCoreError.io(operation: "write Parquet staging data", path: url.path, code: EIO)
-            }
-            offset += result
-        }
+        try data.withUnsafeBytes { try output.write($0, isCancelled: isCancelled) }
     }
 }
 

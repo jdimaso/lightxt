@@ -1,5 +1,6 @@
 import AppKit
 import QuartzCore
+import UniformTypeIdentifiers
 
 private nonisolated struct JSONSidebarPreviewBatch: Sendable {
     let page: JSONStructureChildrenPage
@@ -444,6 +445,7 @@ final class LighTxtWindowController: NSWindowController, NSWindowDelegate {
                 url: url,
                 deliveryQueue: .main,
                 documentIsClean: !document.session.isEdited,
+                pinnedState: document.session.engine.pinnedFileState,
                 onFailure: { [weak self] error in
                     MainActor.assumeIsolated {
                         self?.editorViewController.showStatusError(error.localizedDescription)
@@ -470,12 +472,14 @@ final class LighTxtWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func documentDidFinishSaving() {
-        guard let url = (document as? LighTxtDocument)?.fileURL else { return }
+        guard let document = document as? LighTxtDocument, let url = document.fileURL else { return }
         if externalFileMonitor?.url.standardizedFileURL != url.standardizedFileURL {
             restartExternalFileMonitoring()
         } else {
-            _ = try? externalFileMonitor?.acknowledgeCurrentFileState()
-            externalFileMonitor?.setDocumentIsClean(true)
+            externalFileMonitor?.setDocumentIsClean(!document.session.isEdited && !document.isDocumentEdited)
+            guard let pinned = document.session.engine.pinnedFileState,
+                  (try? externalFileMonitor?.acknowledgeCurrentFileState(matching: pinned)) == true else { return }
+            acknowledgeNSDocumentMetadata(for: pinned)
             externalChangeDecisions.reset()
             latestExternalFileChange = nil
             editorViewController.dismissExternalChange()
@@ -730,10 +734,10 @@ final class LighTxtWindowController: NSWindowController, NSWindowDelegate {
                 // If the reader did not pin successfully, or the path already
                 // moved on to another revision, retain the monitor baseline so
                 // its scheduled sample presents that revision for consent.
-            } else {
-                _ = try? externalFileMonitor?.acknowledgeCurrentFileState()
+            } else if let pinned = document.session.engine.pinnedFileState {
+                _ = try? externalFileMonitor?.acknowledgeCurrentFileState(matching: pinned)
             }
-            externalFileMonitor?.setDocumentIsClean(true)
+            externalFileMonitor?.setDocumentIsClean(!document.session.isEdited && !document.isDocumentEdited)
             if let change = requestedChange {
                 externalChangeDecisions.accept(change)
             } else {
@@ -1084,6 +1088,7 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
     private var skipNextCSVSidebarRevealRange: Range<Int64>?
     private var saveObserver: NSObjectProtocol?
     private let jsonStructureController = JSONStructureController()
+    private var jsonExportCancellation: CancellationToken?
     private let jsonPageSize = 256
     private var jsonKnownRevision: UInt64?
     private var jsonRebuildWork: DispatchWorkItem?
@@ -1138,12 +1143,16 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
 
     deinit {
         if let saveObserver { NotificationCenter.default.removeObserver(saveObserver) }
+        jsonExportCancellation?.cancel()
         jsonRebuildWork?.cancel()
         searchPreviewCancellation?.cancel()
         prettifyCancellation?.cancel()
     }
 
     func prepareForWindowClose() {
+        jsonExportCancellation?.cancel()
+        jsonExportCancellation = nil
+        (view.window?.attachedSheet as? JSONArrayTablePanel)?.dismiss()
         jsonRebuildWork?.cancel()
         searchPreviewCancellation?.cancel()
         prettifyCancellation?.cancel()
@@ -1373,11 +1382,10 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
 
     func scrollToEndOfDocument() {
         let end = session.byteCount
-        let lower = max(0, end - 1)
         if presentationMode != .edit {
             setPresentationMode(.edit, notifyIntegration: true)
         }
-        editorView.scrollTo(byteRange: lower..<end)
+        editorView.scrollTo(byteRange: end..<end)
     }
 
     func presentExternalChange(
@@ -1929,7 +1937,7 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
         let generation = searchPreviewGeneration
         let query = session.searchQuery
 
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let payload: Result<(JSONStructureAncestry, [JSONStructureNodePreview?]), Error>
             do {
                 let ancestry = try index.containerAncestry(
@@ -2044,6 +2052,7 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
                 subtitle: jsonSubtitle(for: node, preview: preview),
                 valueText: jsonValueText(for: node, preview: preview),
                 valueType: jsonTypeLabel(for: node),
+                webLinks: jsonWebLinks(for: preview),
                 range: node.byteRange,
                 kind: syntaxFoldKind(for: node.kind),
                 children: [child],
@@ -2396,6 +2405,7 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
     }
 
     private func resetJSONSidebarState() {
+        (view.window?.attachedSheet as? JSONArrayTablePanel)?.dismiss()
         jsonSidebarRequestGeneration &+= 1
         revealFirstJSONRecordAfterJump = false
         jsonStructureController.cancelPageRequests()
@@ -2974,6 +2984,21 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
             action: #selector(copyJSONPathFromMenu(_:)),
             identifier: node.identifier
         ))
+        if JSONValueExport.canExport(jsonNode) {
+            menu.addItem(.separator())
+            if jsonNode.kind == .array {
+                menu.addItem(jsonCopyMenuItem(
+                    title: "Open Array as Table…",
+                    action: #selector(openJSONArrayFromMenu(_:)),
+                    identifier: node.identifier
+                ))
+            }
+            menu.addItem(jsonCopyMenuItem(
+                title: "Export Complete JSON Value…",
+                action: #selector(exportJSONValueFromMenu(_:)),
+                identifier: node.identifier
+            ))
+        }
         return menu
     }
 
@@ -3009,7 +3034,7 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
             case .success(let page):
                 // Child labels perform bounded source reads. Decode the whole
                 // page away from MainActor, then publish one UI batch.
-                DispatchQueue.global(qos: .userInitiated).async {
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                     let previews = page.nodes.map { try? index.preview(for: $0) }
                     let batch = JSONSidebarPreviewBatch(page: page, previews: previews)
                     DispatchQueue.main.async { [weak self] in
@@ -3068,6 +3093,7 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
                 subtitle: subtitle,
                 valueText: jsonValueText(for: node, preview: preview),
                 valueType: jsonTypeLabel(for: node),
+                webLinks: jsonWebLinks(for: preview),
                 range: node.byteRange,
                 kind: syntaxFoldKind(for: node.kind),
                 childState: node.kind.isContainer && (node.childCount ?? 0) > 0 ? .unloaded : .leaf
@@ -3172,6 +3198,109 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
         return item
     }
 
+    private func jsonSelection(_ identifier: String) -> (JSONStructureIndex, JSONStructureNode)? {
+        guard presentationMode == .view, session.syntaxFileType.hasJSONTree, !sidebarShowsSearchResults,
+              let index = jsonStructureController.index, index.isOpen,
+              jsonPresentedGeneration == index.generation,
+              let node = jsonNodeBySidebarIdentifier[identifier] else {
+            statusBar.setState("The selected JSON row is no longer available.", busy: false, isError: true)
+            return nil
+        }
+        return (index, node)
+    }
+
+    @objc private func openJSONArrayFromMenu(_ sender: NSMenuItem) {
+        guard let window = view.window, let identifier = sender.representedObject as? String,
+              let (index, array) = jsonSelection(identifier), array.kind == .array else { return }
+        let panel = JSONArrayTablePanel(index: index, array: array)
+        panel.sourceUnavailableReason = { [weak self] in self?.session.readOnlyNotice }
+        window.beginSheet(panel) { [weak self] _ in
+            guard let self, let range = panel.sourceRange, self.presentationMode == .view,
+                  self.jsonStructureController.index === index, index.isOpen,
+                  !self.session.isReadOnly else { return }
+            self.pendingEditRevealRange = range
+            self.setPresentationMode(.edit, notifyIntegration: true)
+        }
+    }
+
+    @objc private func exportJSONValueFromMenu(_ sender: NSMenuItem) {
+        guard let window = view.window, jsonExportCancellation == nil,
+              let identifier = sender.representedObject as? String,
+              let (index, node) = jsonSelection(identifier) else { return }
+        let selection: JSONValueExport
+        do {
+            selection = try JSONValueExport(
+                index: index, node: node, sourceURL: document?.fileURL ?? session.originalSourceURL
+            )
+        } catch {
+            window.presentError(error)
+            return
+        }
+        let panel = NSSavePanel()
+        panel.title = "Export Complete JSON Value"
+        panel.prompt = "Export"
+        panel.nameFieldStringValue = "value.json"
+        panel.allowedContentTypes = [.json]
+        panel.isExtensionHidden = false
+        panel.canCreateDirectories = true
+        panel.beginSheetModal(for: window) { [weak self, weak window] response in
+            guard response == .OK, let self, let window, let url = panel.url else { return }
+            self.exportJSON(selection, to: url, in: window)
+        }
+    }
+
+    private func exportJSON(_ selection: JSONValueExport, to destination: URL, in window: NSWindow) {
+        let access = destination.startAccessingSecurityScopedResource()
+        let expected: FileFingerprint?
+        do {
+            expected = try TabularExportSink.expectedDestination(at: destination)
+        } catch {
+            if access { destination.stopAccessingSecurityScopedResource() }
+            window.presentError(error)
+            return
+        }
+        let cancellation = CancellationToken()
+        jsonExportCancellation = cancellation
+        let progress = NSProgressIndicator(frame: NSRect(x: 0, y: 0, width: 300, height: 16))
+        progress.isIndeterminate = false
+        progress.maxValue = 1
+        let alert = NSAlert()
+        alert.messageText = "Exporting JSON…"
+        alert.informativeText = destination.lastPathComponent
+        alert.accessoryView = progress
+        alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+        alert.beginSheetModal(for: window) { response in
+            if response == .alertFirstButtonReturn { cancellation.cancel() }
+        }
+        Task { [weak self] in
+            let result = await Task.detached(priority: .userInitiated) {
+                defer { if access { destination.stopAccessingSecurityScopedResource() } }
+                return Result {
+                    var lastPercent = 0
+                    try selection.write(
+                        to: destination, expectedDestination: expected, cancellation: cancellation
+                    ) { update in
+                        let percent = Int(update.fractionCompleted * 100)
+                        guard percent > lastPercent else { return }
+                        lastPercent = percent
+                        DispatchQueue.main.async { progress.doubleValue = update.fractionCompleted }
+                    }
+                }
+            }.value
+            alert.window.sheetParent?.endSheet(alert.window, returnCode: .abort)
+            guard let self, self.jsonExportCancellation === cancellation else { return }
+            self.jsonExportCancellation = nil
+            switch result {
+            case .success:
+                self.statusBar.setState("Exported JSON to " + destination.lastPathComponent, busy: false)
+            case .failure(is CancellationError):
+                self.statusBar.setState("JSON export cancelled", busy: false)
+            case let .failure(error):
+                self.statusBar.setState(error.localizedDescription, busy: false, isError: true)
+            }
+        }
+    }
+
     @objc private func copyJSONValueFromMenu(_ sender: NSMenuItem) {
         beginJSONCopy(.value, from: sender)
     }
@@ -3193,16 +3322,7 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
     }
 
     private func beginJSONCopy(_ request: JSONSidebarCopyRequest, identifier: String) {
-        guard presentationMode == .view,
-              session.syntaxFileType.hasJSONTree,
-              !sidebarShowsSearchResults,
-              let index = jsonStructureController.index,
-              index.isOpen,
-              jsonPresentedGeneration == index.generation,
-              let node = jsonNodeBySidebarIdentifier[identifier] else {
-            statusBar.setState("Could not copy JSON: the selected row is no longer available.", busy: false, isError: true)
-            return
-        }
+        guard let (index, node) = jsonSelection(identifier) else { return }
 
         let pathSegments: [JSONStructurePathSegment]?
         if request == .path {
@@ -3216,7 +3336,7 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
         }
 
         statusBar.setState("Preparing \(request.subject)…", busy: true)
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let result: Result<JSONSidebarPasteboardPayload, Error>
             do {
                 let payload: JSONSidebarPasteboardPayload
@@ -3354,6 +3474,7 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
             subtitle: subtitle,
             valueText: jsonValueText(for: node, preview: preview),
             valueType: jsonTypeLabel(for: node),
+            webLinks: jsonWebLinks(for: preview),
             range: node.byteRange,
             kind: syntaxFoldKind(for: node.kind),
             childState: node.kind.isContainer && (node.childCount ?? 0) > 0 ? .unloaded : .leaf
@@ -3391,10 +3512,17 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
         }
     }
 
+    private func jsonWebLinks(for preview: JSONStructureNodePreview?) -> [JSONWebLink] {
+        guard let preview, !preview.webLinks.isEmpty else { return [] }
+        let displayed = sanitizedJSONText(preview.value, maximumCharacters: 180)
+        return preview.webLinks.compactMap { $0.inQuotedText(displayed) }
+    }
+
     private func jsonValueText(for node: JSONStructureNode, preview: JSONStructureNodePreview?) -> String {
         if let issue = node.recordIssue { return issue.message }
         let raw = sanitizedJSONText(preview?.value ?? "", maximumCharacters: 180)
-        let suffix = (preview?.valueWasTruncated ?? false) ? "…" : ""
+        let shortened = preview.map { $0.valueWasTruncated || $0.value.count > 180 } ?? false
+        let suffix = shortened ? "…" : ""
         func counted(_ noun: String) -> String {
             let count = node.childCount ?? 0
             return "\(count.formatted()) \(noun)\(count == 1 ? "" : "s")"
@@ -4206,6 +4334,7 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
         guard presentationMode == .view,
               session.syntaxFileType == .csv,
               !isCSVInMemoryMode,
+              let expectedDataRowCount = csvTableView.completedDataRowCount,
               let document,
               let url = document.fileURL else {
             NSSound.beep()
@@ -4235,7 +4364,9 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
             url: url,
             delimiter: delimiter,
             firstRowIsHeader: firstRowIsHeader,
-            columnNames: columnNames
+            columnNames: columnNames,
+            expectedDataRowCount: expectedDataRowCount,
+            originalURL: session.originalSourceURL
         )
         parquetTableView.focusTable()
         refreshChrome()

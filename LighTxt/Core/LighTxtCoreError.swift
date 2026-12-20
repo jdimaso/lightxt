@@ -3,6 +3,7 @@ import Foundation
 /// Errors surfaced by the file-backed editing engine.
 public nonisolated enum LighTxtCoreError: Error, LocalizedError, Equatable {
     case documentClosed
+    case saveInProgress
     case documentHasNoSaveDestination
     case fileTooLarge(Int64)
     case invalidByteRange(requested: Range<Int64>, byteCount: Int64)
@@ -36,6 +37,8 @@ public nonisolated enum LighTxtCoreError: Error, LocalizedError, Equatable {
         switch self {
         case .documentClosed:
             return "The document is closed."
+        case .saveInProgress:
+            return "Wait for the current save to finish before changing this document."
         case .documentHasNoSaveDestination:
             return "This untitled document has no current file location. Choose Save As to store it."
         case let .fileTooLarge(size):
@@ -71,7 +74,7 @@ public nonisolated enum LighTxtCoreError: Error, LocalizedError, Equatable {
         case let .overlappingSearchMatches(previousEnd, next):
             return "Replace All cannot apply overlapping matches (previous end \(previousEnd), next \(next))."
         case .copyDestinationMatchesDocument:
-            return "Save a Copy requires a destination different from the open document."
+            return "Choose a destination different from the open document."
         case let .io(operation, path, code):
             return "Could not \(operation) \(path) (POSIX error \(code): \(String(cString: strerror(code))))."
         }

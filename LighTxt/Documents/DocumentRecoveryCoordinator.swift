@@ -1,8 +1,7 @@
 import Foundation
 
 /// Debounces accepted byte edits before handing them to the durable core
-/// journal. Typing therefore pays no synchronous fsync cost; a close/quit
-/// performs one final bounded flush.
+/// journal. Typing therefore pays no synchronous fsync cost.
 @MainActor
 final class DocumentRecoveryCoordinator {
     private enum Base: Sendable {
@@ -183,7 +182,7 @@ final class DocumentRecoveryCoordinator {
             task.values["untitled"] = "false"
             latestMetadata.task = task
         }
-        latestMetadata = latestMetadata.clampingOffsets(to: snapshot.byteCount)
+        latestMetadata = latestMetadata.clampingOffsets(to: snapshot.byteCount).omittingOversizedSearchQuery()
         let metadata = latestMetadata
         queue.async { [weak self, storage] in
             guard !cancellation.isCancelled else { return }
@@ -203,7 +202,7 @@ final class DocumentRecoveryCoordinator {
 
     func updateMetadata(_ metadata: RecoveryMetadata, byteCount: Int64) {
         guard !isStopped else { return }
-        latestMetadata = metadata.clampingOffsets(to: byteCount)
+        latestMetadata = metadata.clampingOffsets(to: byteCount).omittingOversizedSearchQuery()
         metadataWorkItem?.cancel()
         let generation = self.generation
         let item = DispatchWorkItem { [weak self] in
@@ -216,8 +215,7 @@ final class DocumentRecoveryCoordinator {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: item)
     }
 
-    /// Waits only at an explicit close/quit boundary. Ordinary typing and
-    /// metadata updates never block the main actor on disk synchronization.
+    /// Lets the runtime harness inspect a durable recovery boundary.
     func flushSynchronously() {
         guard !isStopped else { return }
         flushWorkItem?.cancel()
@@ -244,14 +242,6 @@ final class DocumentRecoveryCoordinator {
         // Waiting here prevents a successfully closed document from being
         // offered as a stale crash-recovery candidate on the next launch.
         queue.sync { [storage] in storage.discardJournal() }
-    }
-
-    func stopRetainingRecovery() {
-        flushSynchronously()
-        guard !isStopped else { return }
-        isStopped = true
-        generation &+= 1
-        queue.sync { [storage] in storage.stopPreservingJournal() }
     }
 
     private func scheduleEditFlush() {
@@ -323,12 +313,14 @@ final class DocumentRecoveryCoordinator {
         in edits: [RecoveryPendingEdit]
     ) -> [RecoveryPendingEdit] {
         guard edits.count > 1 else { return edits }
+        let limit = RecoveryJournalConfiguration.default.maximumInsertedBytesPerOperation
         var result: [RecoveryPendingEdit] = []
         result.reserveCapacity(edits.count)
         for edit in edits {
             if let previous = result.last,
                previous.byteRange.isEmpty,
                edit.byteRange.isEmpty,
+               previous.replacement.count <= limit - edit.replacement.count,
                let expectedOffset = Int64(exactly: previous.replacement.count)
                     .flatMap({ previous.byteRange.lowerBound.addingReportingOverflow($0) })
                     .flatMap({ $0.overflow ? nil : $0.partialValue }),

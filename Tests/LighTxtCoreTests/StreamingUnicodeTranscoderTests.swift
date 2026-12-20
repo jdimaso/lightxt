@@ -119,6 +119,19 @@ final class StreamingUnicodeTranscoderTests: XCTestCase {
         XCTAssertEqual(updates.last?.fractionCompleted, 1)
     }
 
+    func testASCIISkipRejectsInterruptedScalarAtBlockBoundary() throws {
+        let url = sourceURL("interrupted-scalar.txt")
+        var input = Data(repeating: 65, count: 4_095)
+        input.append(0xE2)
+        input.append(Data(repeating: 66, count: 8_192))
+        try input.write(to: url)
+        let engine = try FileBackedPieceTable(opening: url)
+        defer { engine.close() }
+        XCTAssertThrowsError(try StreamingUnicodeTranscoder.validateUTF8(snapshot: engine.snapshot())) {
+            XCTAssertEqual($0 as? UnicodeTranscodingError, .malformedInput(encoding: .utf8, byteOffset: 4_095))
+        }
+    }
+
     func testSnapshotUTF8ValidationRejectsBytesBeyondSampleAndTruncatedEOF() throws {
         let lateSource = sourceURL("snapshot-late-invalid.txt")
         var lateInput = Data(repeating: 0x61, count: (64 << 10) + 7)

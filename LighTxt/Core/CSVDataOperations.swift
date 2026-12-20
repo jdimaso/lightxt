@@ -1838,8 +1838,11 @@ public nonisolated enum CSVRowMutationPlanner {
         guard completed.progress.totalRecordCount == beforeRecord else {
             throw CSVDataOperationError.invalidRecord(beforeRecord)
         }
-        guard snapshot.byteCount > 0 else {
-            return ByteEdit(byteRange: 0..<0, replacement: encoded)
+        // An empty, unterminated record needs a quoted empty field. Zero
+        // bytes would merely terminate the previous row or leave no row.
+        let finalRecord = encoded.isEmpty ? Data([0x22, 0x22]) : encoded
+        if beforeRecord == 0 {
+            return ByteEdit(byteRange: snapshot.byteCount..<snapshot.byteCount, replacement: finalRecord)
         }
         let last = try snapshot.byte(at: snapshot.byteCount - 1)
         var replacement = Data()
@@ -1848,7 +1851,7 @@ public nonisolated enum CSVRowMutationPlanner {
             replacement.append(lineEnding.bytes)
         } else {
             replacement.append(lineEnding.bytes)
-            replacement.append(encoded)
+            replacement.append(finalRecord)
         }
         return ByteEdit(
             byteRange: snapshot.byteCount..<snapshot.byteCount,
@@ -1865,14 +1868,18 @@ public nonisolated enum CSVRowMutationPlanner {
               let location = try index.recordLocation(forRecord: record) else {
             throw CSVDataOperationError.invalidRecord(record)
         }
+        return ByteEdit(byteRange: try deletionRange(for: location, snapshot: snapshot), replacement: Data())
+    }
+
+    static func deletionRange(
+        for location: CSVRowIndex.RecordLocation,
+        snapshot: DocumentSnapshot
+    ) throws -> Range<Int64> {
         let deletionStart = try csvContentStartPreservingUTF8BOM(
             snapshot: snapshot,
             location: location
         )
-        return ByteEdit(
-            byteRange: deletionStart..<location.completeRange.upperBound,
-            replacement: Data()
-        )
+        return deletionStart..<location.completeRange.upperBound
     }
 
     private static func inferredLineEnding(
@@ -2003,6 +2010,11 @@ public nonisolated enum CSVColumnMutationPlanner {
                     throw CSVRowIndex.IndexError.inconsistentCheckpointData
                 }
                 range = previous.byteRange.upperBound..<target.byteRange.upperBound
+            }
+            // A lone empty field at EOF must still be a record on reopen.
+            if range.upperBound == snapshot.byteCount,
+               range.lowerBound == (try csvContentStartPreservingUTF8BOM(snapshot: snapshot, location: location)) {
+                return ByteEdit(byteRange: range, replacement: Data([0x22, 0x22]))
             }
             return ByteEdit(byteRange: range, replacement: Data())
         }
@@ -3005,13 +3017,13 @@ private nonisolated struct CSVHyperLogLog {
 nonisolated enum CSVAnalysisReader {
     static func read(snapshot: DocumentSnapshot, index: CSVRowIndex, firstRecord: Int64,
                      filters: [CSVColumnFilter], rowMap: CSVRowMap?, rows: IndexSet?,
-                     columns: [Int], visit: ([String?]) throws -> Void) throws {
+                     columns: [Int], preserveRowOrder: Bool = false, visit: ([String?]) throws -> Void) throws {
         try Task.checkCancellation()
         if rows?.isEmpty == true { return }
         let cancelled: CSVRowIndex.CancellationCheck = { Task.isCancelled }
         let contiguousRange = rows?.rangeView.count == 1 ? rows?.rangeView.first : nil
         let wholeProjection = contiguousRange.map { $0.lowerBound == 0 && Int64($0.upperBound) == rowMap?.rowCount } ?? false
-        let scanFilteredSource = rows == nil || wholeProjection
+        let scanFilteredSource = rows == nil || (wholeProjection && (!preserveRowOrder || rowMap?.isSourceOrdered == true))
         let groups = scanFilteredSource ? compileCSVColumnFilterGroups(filters) : []
         let requested = Set(columns + groups.map(\.column))
         let fieldLimit = 1 << 20

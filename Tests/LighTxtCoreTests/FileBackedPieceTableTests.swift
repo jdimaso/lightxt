@@ -375,6 +375,91 @@ final class FileBackedPieceTableTests: XCTestCase {
                                                        expectedDestination: fingerprint))
     }
 
+    func testSaveRefreshesModificationDateWithoutChangingPermissions() throws {
+        let url = try makeFile(named: "old.txt", contents: Data("A".utf8))
+        let oldDate = Date(timeIntervalSince1970: 946_684_800)
+        try FileManager.default.setAttributes(
+            [.modificationDate: oldDate, .posixPermissions: 0o640], ofItemAtPath: url.path
+        )
+        let table = try FileBackedPieceTable(opening: url)
+        for value in ["B", "C"] {
+            try table.replace(byteRange: 0..<1, withUTF8: value)
+            try table.save()
+            let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+            XCTAssertGreaterThan(try XCTUnwrap(attributes[.modificationDate] as? Date), oldDate)
+            XCTAssertEqual(attributes[.posixPermissions] as? Int, 0o640)
+            XCTAssertEqual(try Data(contentsOf: url), Data(value.utf8))
+            XCTAssertFalse(table.hasUnsavedChanges)
+        }
+    }
+
+    func testCleanAndEditedCopiesPreserveDestinationModeAndACL() throws {
+        let source = try makeFile(named: "source.txt", contents: Data("source".utf8))
+        XCTAssertEqual(chmod(source.path, 0o644), 0)
+        let table = try FileBackedPieceTable(opening: source)
+        let acl = try XCTUnwrap(acl_from_text("!#acl 1\ngroup::everyone::deny:execute\n"))
+        defer { acl_free(UnsafeMutableRawPointer(acl)) }
+        func aclText(_ url: URL) throws -> String {
+            let value = try XCTUnwrap(acl_get_file(url.path, ACL_TYPE_EXTENDED))
+            defer { acl_free(UnsafeMutableRawPointer(value)) }
+            let text = try XCTUnwrap(acl_to_text(value, nil))
+            defer { acl_free(text) }
+            return String(cString: text)
+        }
+
+        for edited in [false, true] {
+            if edited { try table.insert(utf8: "!", at: table.byteCount) }
+            let target = try makeFile(named: "existing.txt", contents: Data("old".utf8))
+            XCTAssertEqual(chmod(target.path, 0o600), 0)
+            XCTAssertEqual(acl_set_file(target.path, ACL_TYPE_EXTENDED, acl), 0)
+            let originalACL = try aclText(target)
+            // Duplicate first creates an empty private scratch destination.
+            let scratch = try makeFile(named: "scratch.txt", contents: Data())
+            XCTAssertEqual(chmod(scratch.path, 0o600), 0)
+            for url in [target, scratch] {
+                try table.saveCopy(to: url)
+                let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+                XCTAssertEqual(attributes[.posixPermissions] as? Int, 0o600)
+                XCTAssertEqual(try Data(contentsOf: url), Data((edited ? "source!" : "source").utf8))
+            }
+            XCTAssertEqual(try aclText(target), originalACL)
+        }
+    }
+
+    func testSaveAsSuspendsMutationsOnlyUntilDestinationChanges() throws {
+        let original = try makeFile(named: "original.txt", contents: Data("original".utf8))
+        let destination = temporaryDirectory.appendingPathComponent("new.txt")
+        let table = try FileBackedPieceTable(opening: original)
+        try table.insert(utf8: "!", at: 8)
+        var attempted = false
+        try table.saveAs(destination, progress: { _ in
+            guard !attempted else { return }
+            attempted = true
+            XCTAssertFalse(table.canUndo)
+            XCTAssertFalse(table.undo())
+            do {
+                try table.insert(utf8: "?", at: 9)
+                XCTFail("Destination-changing Save As accepted a mutation on the old backing")
+            } catch {
+                XCTAssertEqual(error as? LighTxtCoreError, .saveInProgress)
+            }
+        })
+        XCTAssertTrue(attempted)
+        try Data("other program".utf8).write(to: original)
+        XCTAssertEqual(try table.snapshot().materializedData(), Data("original!".utf8))
+        try table.insert(utf8: "?", at: 9)
+        try table.save()
+        XCTAssertEqual(try Data(contentsOf: destination), Data("original!?".utf8))
+        XCTAssertEqual(try Data(contentsOf: original), Data("other program".utf8))
+
+        let cancellation = CancellationToken()
+        cancellation.cancel()
+        XCTAssertThrowsError(try table.saveAs(original, cancellation: cancellation))
+        try table.insert(utf8: ".", at: 10)
+        XCTAssertTrue(table.undo())
+        XCTAssertEqual(try table.snapshot().materializedData(), Data("original!?".utf8))
+    }
+
     func testExternalAtomicReplacementKeepsFullSaveAsAvailable() throws {
         let source = try makeFile(named: "replaced.txt", contents: Data("original".utf8))
         let table = try FileBackedPieceTable(opening: source)
@@ -399,6 +484,22 @@ final class FileBackedPieceTableTests: XCTestCase {
             }
         }
         XCTAssertEqual(try Data(contentsOf: source), Data("external-longer".utf8))
+    }
+
+    func testRemovedDestinationDuringSaveStillReportsAConflict() throws {
+        let source = try makeFile(named: "removed.txt", contents: Data("old".utf8))
+        let table = try FileBackedPieceTable(opening: source)
+        try table.replace(byteRange: 0..<3, withUTF8: "new")
+        XCTAssertThrowsError(try table.save(progress: { update in
+            if update.bytesWritten == 0 { XCTAssertEqual(unlink(source.path), 0) }
+        })) { error in
+            guard case LighTxtCoreError.fileChangedExternally = error else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: source.path))
+        XCTAssertTrue(table.hasUnsavedChanges)
+        XCTAssertEqual(try text(of: table), "new")
     }
 
     func testInPlaceTruncateReturnsRecoverableErrorForExistingSnapshot() throws {

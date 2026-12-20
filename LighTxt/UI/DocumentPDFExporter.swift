@@ -29,17 +29,6 @@ struct DocumentPDFPageSetup: Sendable, Equatable {
         footerHeight: 22
     )
 
-    static let a4 = DocumentPDFPageSetup(
-        paperWidth: 595.28,
-        paperHeight: 841.89,
-        leftMargin: 54,
-        rightMargin: 54,
-        topMargin: 42,
-        bottomMargin: 36,
-        headerHeight: 22,
-        footerHeight: 22
-    )
-
     @MainActor
     static func from(_ printInfo: NSPrintInfo) -> DocumentPDFPageSetup {
         var width = Double(printInfo.paperSize.width)

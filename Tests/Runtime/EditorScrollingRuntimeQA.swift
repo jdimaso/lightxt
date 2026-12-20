@@ -14,6 +14,10 @@ struct EditorScrollingRuntimeQA {
         guard CommandLine.arguments.count >= 3 else { throw QAError.usage }
         _ = NSApplication.shared
         try assertDocumentWideEditing()
+        try assertViewportCoordinates()
+        try assertDocumentBoundaries()
+        try assertVisibleSyntax()
+        try assertJSONWebLinks()
         let fixture = URL(fileURLWithPath: CommandLine.arguments[1])
         let capture = URL(fileURLWithPath: CommandLine.arguments[2])
         let source = try Data(contentsOf: fixture)
@@ -273,6 +277,182 @@ struct EditorScrollingRuntimeQA {
         guard delegate.editorDocumentByteCount == 0 else { throw QAError.failed("Delete stopped at a viewport boundary") }
     }
 
+    private static func assertDocumentBoundaries() throws {
+        enum Action: CaseIterable { case follow, collapse, end, extendEnd, beginning, extendBeginning }
+        let replacement = Data("X".utf8)
+        let fixtures = [
+            Data(String(repeating: "€", count: 4_096).utf8),
+            Data((String(repeating: "€\n", count: 152_000) + "Z").utf8),
+            Data(String(repeating: "0123456789abcdef0123456789abcde\n", count: 32_768).utf8),
+            Data(repeating: 0x61, count: 65_536)
+        ]
+        for bytes in fixtures {
+            let end = Int64(bytes.count)
+            for action in Action.allCases {
+                try autoreleasepool {
+                    let delegate = try QAEditorDelegate(bytes: bytes)
+                    let editor = VirtualTextEditorView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+                    editor.editorDelegate = delegate
+                    editor.layoutSubtreeIfNeeded()
+                    guard let text = descendant(of: editor, as: NSTextView.self) else { throw QAError.failed("Missing editor") }
+                    let expected: Range<Int64>
+                    switch action {
+                    case .follow:
+                        editor.scrollTo(byteRange: end..<end)
+                        expected = end..<end
+                    case .collapse:
+                        text.selectAll(nil)
+                        text.moveRight(nil)
+                        expected = end..<end
+                    case .end:
+                        text.moveToEndOfDocument(nil)
+                        expected = end..<end
+                    case .extendEnd:
+                        text.moveToEndOfDocumentAndModifySelection(nil)
+                        expected = 0..<end
+                    case .beginning:
+                        editor.scrollTo(byteRange: end..<end)
+                        text.moveToBeginningOfDocument(nil)
+                        expected = 0..<0
+                    case .extendBeginning:
+                        editor.scrollTo(byteRange: end..<end)
+                        text.moveToBeginningOfDocumentAndModifySelection(nil)
+                        expected = 0..<end
+                    }
+                    guard editor.selectedGlobalByteRange == expected else {
+                        throw QAError.failed("\(action) selected \(editor.selectedGlobalByteRange), expected \(expected)")
+                    }
+                    text.insertText("X", replacementRange: text.selectedRange())
+                    pumpRunLoop(for: 0.02)
+                    var updated = bytes
+                    updated.replaceSubrange(Int(expected.lowerBound)..<Int(expected.upperBound), with: replacement)
+                    let snapshot = try delegate.editorSnapshot()
+                    guard try snapshot.data(in: 0..<snapshot.byteCount) == updated,
+                          delegate.engine.undo(), try delegate.editorSnapshot().data(in: 0..<end) == bytes else {
+                        throw QAError.failed("\(action) changed the wrong bytes or failed undo in \(end) bytes")
+                    }
+                }
+            }
+        }
+
+        let delegate = try QAEditorDelegate(bytes: fixtures[2])
+        let editor = VirtualTextEditorView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+        editor.editorDelegate = delegate
+        guard let text = descendant(of: editor, as: NSTextView.self) else { throw QAError.failed("Missing editor") }
+        let anchor: Int64 = 23
+        editor.scrollTo(byteRange: anchor..<anchor)
+        text.moveLeftAndModifySelection(nil)
+        text.moveToEndOfDocumentAndModifySelection(nil)
+        guard editor.selectedGlobalByteRange == anchor..<delegate.editorDocumentByteCount else {
+            throw QAError.failed("Extending to EOF lost the native selection anchor: \(editor.selectedGlobalByteRange)")
+        }
+        text.moveToBeginningOfDocumentAndModifySelection(nil)
+        guard editor.selectedGlobalByteRange == 0..<anchor else {
+            throw QAError.failed("Reversing a document-wide selection moved its anchor")
+        }
+    }
+
+    private static func assertViewportCoordinates() throws {
+        let ascii = ViewportUTF8Map(data: Data(String(repeating: "x\n", count: 250_000).utf8))
+        for offset in stride(from: -1, through: 500_002, by: 7) {
+            let clamped = min(500_000, max(0, offset))
+            guard ascii.byteOffset(forUTF16Offset: offset, bias: .leading) == clamped,
+                  ascii.utf16Offset(forByteOffset: offset, bias: .trailing) == clamped else {
+                throw QAError.failed("ASCII byte/UTF-16 offset mismatch at \(offset)")
+            }
+        }
+        guard ascii.lineBreakCount(beforeUTF16Offset: 499_999) == 249_999 else {
+            throw QAError.failed("Incorrect line number near the end of a dense viewport")
+        }
+        // A CRLF across a checkpoint, a supplementary scalar and NSString's
+        // other line terminators must all keep their original coordinates.
+        let mixed = ViewportUTF8Map(data: Data((String(repeating: "x", count: 2_047)
+            + "\r\n🙂\r€\n\u{85}\u{2028}\u{2029}").utf8))
+        guard mixed.lineBreakCount(beforeUTF16Offset: 2_048) == 0,
+              mixed.lineBreakCount(beforeUTF16Offset: 2_049) == 1,
+              mixed.lineBreakCount(beforeUTF16Offset: mixed.utf16Count) == 6,
+              mixed.byteOffset(forUTF16Offset: 2_050, bias: .leading) == 2_049,
+              mixed.byteOffset(forUTF16Offset: 2_050, bias: .trailing) == 2_053,
+              mixed.utf16Offset(forByteOffset: 2_051, bias: .leading) == 2_049,
+              mixed.utf16Offset(forByteOffset: 2_051, bias: .trailing) == 2_051 else {
+            throw QAError.failed("UTF-16 or gutter mapping lost a mixed-text checkpoint boundary")
+        }
+    }
+
+    /// Exercise the editor's real glyph hit test without contacting a browser.
+    private static func assertJSONWebLinks() throws {
+        let longLink = "https://example.org/" + String(repeating: "x", count: 9_000) + "?end=1"
+        let fixtures: [(String, String, String?)] = [
+            (#"{"url":"https://example.org/path?q=1&b=2#end"}"#, "path", "https://example.org/path?q=1&b=2#end"),
+            (#"{"url":"🪴 \"quoted\" \uD83D\uDE80 https:\/\/example.org\/a\u003Fb=1\u0026c=2"}"#,
+             "003F", "https://example.org/a?b=1&c=2"),
+            (#"{"text":"https://one.example and https://two.example/b"}"#, "two", "https://two.example/b"),
+            (#"{"text":"https://one.example and https://two.example/b"}"#, "and", nil),
+            (#"{"url":"https://example.org/unterminated"#, "example", nil),
+            (#"{"url":"https://example.org/invalid\q"}"#, "example", nil),
+            (#"{"url":"file:///tmp/local.txt"}"#, "local", nil),
+            (#"{"url":"https://example.org"}"#, "url", nil),
+            (#"{"url":"\#(longLink)"}"#, "example", longLink),
+            (#"{"url":"https://example.org/"# + String(repeating: "x", count: 70_000) + #""}"#, "example", nil)
+        ]
+        for (source, needle, expected) in fixtures {
+            let delegate = try QAEditorDelegate(bytes: Data(source.utf8))
+            delegate.editorSyntaxFileType = .json
+            let editor = VirtualTextEditorView(frame: NSRect(x: 0, y: 0, width: 1_000, height: 500))
+            editor.editorDelegate = delegate
+            editor.layoutSubtreeIfNeeded()
+            guard let text = descendant(of: editor, as: NSTextView.self), let layout = text.layoutManager,
+                  let container = text.textContainer else { throw QAError.failed("No editor for JSON links") }
+            let index = (text.string as NSString).range(of: needle).location
+            guard index != NSNotFound else { throw QAError.failed("Expected JSON link sample in the viewport") }
+            let glyph = layout.glyphIndexForCharacter(at: index)
+            let rect = layout.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container)
+            let point = NSPoint(x: rect.midX + text.textContainerOrigin.x, y: rect.midY + text.textContainerOrigin.y)
+            for type in [SyntaxFileType.json, .jsonLines, .markdown] {
+                delegate.editorSyntaxFileType = type
+                let target = editor.jsonWebLink(at: point, modifiers: .command)
+                guard target?.absoluteString == (type.hasJSONTree ? expected : nil),
+                      editor.jsonWebLink(at: point, modifiers: []) == nil,
+                      editor.jsonWebLink(at: point, modifiers: [.command, .shift]) == nil,
+                      editor.jsonWebLink(at: .zero, modifiers: .command) == nil,
+                      !delegate.engine.hasUnsavedChanges else {
+                    throw QAError.failed("Unexpected \(type) command-click on \(needle)")
+                }
+            }
+        }
+    }
+
+    private static func assertVisibleSyntax() throws {
+        let row = "{\"id\":123,\"v\":true}\n"
+        let bytes = Data(String(repeating: row, count: 24_500).utf8)
+        let delegate = try QAEditorDelegate(bytes: bytes)
+        delegate.editorSyntaxFileType = .jsonLines
+        let editor = VirtualTextEditorView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+        editor.editorDelegate = delegate
+        editor.layoutSubtreeIfNeeded()
+        guard let text = descendant(of: editor, as: NSTextView.self), let storage = text.textStorage else {
+            throw QAError.failed("Missing syntax storage")
+        }
+        let key = LighTxtTheme.resolved(SyntaxPalette.color(for: .key), for: editor.effectiveAppearance)
+        for index in [12_000, 24_499, 0] {
+            let offset = index * row.utf8.count + 2
+            editor.scrollTo(byteRange: Int64(offset)..<Int64(offset + 1))
+            let deadline = Date().addingTimeInterval(5)
+            while (storage.attribute(.foregroundColor, at: offset, effectiveRange: nil) as? NSColor) != key {
+                guard Date() < deadline else { throw QAError.failed("Visible JSON key at byte \(offset) lost its color") }
+                pumpRunLoop(for: 0.01)
+            }
+        }
+        var limits = SyntaxLimits(maximumSpans: 2)
+        limits.firstHighlightedByte = 14
+        let result = ViewportSyntaxHighlighter.highlight(
+            Data("select 1; /* still in comment */ select".utf8), as: .sql, limits: limits
+        )
+        guard result.spans.map(\.kind) == [.comment, .keyword] else {
+            throw QAError.failed("Skipping hidden spans lost the preceding lexical state")
+        }
+    }
+
     private static func assertComfortScrollerMetrics() throws {
         guard LighTxtComfortScroller.isCompatibleWithOverlayScrollers else {
             throw QAError.failed("Comfort scroller disabled native overlay compatibility")
@@ -351,7 +531,7 @@ private final class QAEditorDelegate: VirtualTextEditorDelegate {
     deinit { try? FileManager.default.removeItem(at: url) }
 
     var editorDocumentByteCount: Int64 { engine.byteCount }
-    var editorSyntaxFileType: SyntaxFileType { .markdown }
+    var editorSyntaxFileType: SyntaxFileType = .markdown
     func editorSnapshot() throws -> DocumentSnapshot { try engine.snapshot() }
     func editorReadBytes(in range: Range<Int64>) throws -> Data { try engine.snapshot().data(in: range) }
     func editorReplaceBytes(in range: Range<Int64>, with replacement: Data) throws {

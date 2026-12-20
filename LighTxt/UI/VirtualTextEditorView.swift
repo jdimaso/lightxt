@@ -77,6 +77,7 @@ private struct ViewportSyntaxInput: Sendable {
     let decoder: ViewportUTF8Map
     let snapshot: DocumentSnapshot
     let baseByteOffset: Int64
+    let visibleRange: Range<Int64>
     let documentByteCount: Int64
     let fileType: SyntaxFileType
     let limits: SyntaxLimits
@@ -86,6 +87,7 @@ private struct ViewportSyntaxOutput: Sendable {
     let generation: UInt64
     let viewportData: Data
     let baseByteOffset: Int64
+    let highlightedRange: Range<Int64>
     let decorations: [ViewportDecoration]
     let folds: [SyntaxFoldRange]
 }
@@ -135,16 +137,33 @@ private enum ViewportSyntaxWorker {
         }
         guard !cancellation.isCancelled else { return nil }
 
-        let highlighted = ViewportSyntaxHighlighter.highlight(
-            input.data,
-            as: input.fileType,
-            baseByteOffset: Int(clamping: input.baseByteOffset),
-            initialState: initialState,
-            limits: input.limits
-        )
+        let absoluteBase = Int(clamping: input.baseByteOffset)
+        var limits = input.limits
+        func highlight() -> SyntaxHighlightResult {
+            ViewportSyntaxHighlighter.highlight(
+                input.data, as: input.fileType, baseByteOffset: absoluteBase,
+                initialState: initialState, limits: limits
+            )
+        }
+        var highlighted = highlight()
         guard !cancellation.isCancelled else { return nil }
 
-        let absoluteBase = Int(clamping: input.baseByteOffset)
+        // Keep full-window coloring for sparse inputs. A dense prefix may use
+        // up every span before the first visible row. In that case, ignore
+        // offscreen tokens while retaining lexical state and a scroll margin.
+        if highlighted.wasTruncated,
+           input.visibleRange.upperBound > Int64(highlighted.spans.last?.range.end ?? absoluteBase) {
+            let margin = limits.maximumSpans / 4
+            limits.firstHighlightedByte = max(0, Int(input.visibleRange.lowerBound - input.baseByteOffset) - margin)
+            if limits.firstHighlightedByte > 0 {
+                highlighted = highlight()
+                guard !cancellation.isCancelled else { return nil }
+            }
+        }
+        let coveredStart = input.baseByteOffset + Int64(limits.firstHighlightedByte)
+        let coveredEnd = highlighted.wasTruncated
+            ? max(input.visibleRange.upperBound, Int64(highlighted.spans.last?.range.end ?? absoluteBase))
+            : input.baseByteOffset + Int64(input.data.count)
         var decorations: [ViewportDecoration] = []
         decorations.reserveCapacity(highlighted.spans.count + input.limits.maximumDiagnostics)
         for (index, span) in highlighted.spans.enumerated() {
@@ -208,6 +227,7 @@ private enum ViewportSyntaxWorker {
             generation: input.generation,
             viewportData: input.data,
             baseByteOffset: input.baseByteOffset,
+            highlightedRange: coveredStart..<coveredEnd,
             decorations: decorations,
             folds: folds.ranges
         )
@@ -236,6 +256,7 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
             if oldValue !== editorDelegate {
                 residentPurgeState = nil
                 selectionOutsideViewport = nil
+                selectionAnchor = nil
                 rememberedHorizontalOffset = leadingHorizontalOrigin
                     ?? scrollView.contentView.bounds.minX
                 loadViewport(centeredAt: 0, preferredSelection: nil)
@@ -249,7 +270,7 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
     private lazy var rulerView = ViewportLineNumberRuler(scrollView: scrollView, orientation: .verticalRuler)
 
     private var sourceBytes = Data()
-    private var decoder = ViewportUTF8Map(data: Data())
+    fileprivate private(set) var decoder = ViewportUTF8Map(data: Data())
     private var viewportRange: Range<Int64> = 0..<0
     private var viewportFirstLine: Int64 = 1
     private var viewportFirstLineStart: Int64 = 0
@@ -259,10 +280,12 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
     private var reloadWork: DispatchWorkItem?
     private var syntaxDebounceWork: DispatchWorkItem?
     private var syntaxCancellation: ViewportSyntaxCancellation?
+    private var highlightedRange: Range<Int64>?
     private var syntaxGeneration: UInt64 = 0
     private var fontSize: CGFloat = 13
     private var fontChoice = LighTxtEditorFontChoice.persisted()
     fileprivate var selectionOutsideViewport: Range<Int64>?
+    private var selectionAnchor: Int64?
     private var requestedSelectionAfterLoad: Range<Int64>?
     private var usesWrappedLongLineViewport = false
     private var appearanceTargetsConfigured = false
@@ -472,6 +495,8 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
     func scrollTo(byteRange: Range<Int64>, select: Bool = true) {
         reactivateAfterResidentPurge()
         guard let delegate = editorDelegate else { return }
+        reloadWork?.cancel()
+        if select { selectionAnchor = nil }
         let total = delegate.editorDocumentByteCount
         let clampedLower = max(0, min(byteRange.lowerBound, total))
         let clampedUpper = max(clampedLower, min(byteRange.upperBound, total))
@@ -902,6 +927,14 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
         guard !desired.isEmpty else { return desired }
         var lower = desired.lowerBound
 
+        // The last window has no space to grow at the right. Trim its
+        // leading partial scalar instead of pushing the true EOF out of view.
+        if desired.upperBound == totalByteCount, lower > 0 {
+            let probe = try delegate.editorReadBytes(in: lower..<(lower + min(3, totalByteCount - lower)))
+            lower += Int64(probe.prefix(while: Self.isUTF8Continuation).count)
+            return lower..<totalByteCount
+        }
+
         if lower > 0, lower < totalByteCount {
             let probeStart = max(0, lower - 3)
             let probe = try delegate.editorReadBytes(in: probeStart..<min(totalByteCount, lower + 1))
@@ -1094,7 +1127,36 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
     fileprivate func selectEntireDocument() {
         guard let delegate = editorDelegate else { return }
         selectGlobalByteRange(0..<delegate.editorDocumentByteCount, scroll: false)
+        selectionAnchor = nil
         updateSelectionStatus()
+    }
+
+    fileprivate func moveToDocumentBoundary(toEnd: Bool, extending: Bool) {
+        reactivateAfterResidentPurge()
+        guard let delegate = editorDelegate else { return }
+        let target = toEnd ? delegate.editorDocumentByteCount : 0
+        let selection = selectedGlobalByteRange
+        let anchor: Int64
+        if !extending {
+            anchor = target
+        } else if let selectionAnchor,
+                  selectionAnchor == selection.lowerBound || selectionAnchor == selection.upperBound {
+            anchor = selectionAnchor
+        } else {
+            anchor = toEnd ? selection.lowerBound : selection.upperBound
+        }
+        let range = min(anchor, target)..<max(anchor, target)
+        if viewportRange.lowerBound <= target, target <= viewportRange.upperBound {
+            selectGlobalByteRange(range, scroll: false)
+            updateSelectionStatus()
+        } else {
+            loadViewport(centeredAt: target, preferredSelection: range)
+            guard viewportRange.lowerBound <= target, target <= viewportRange.upperBound else { return }
+        }
+        selectionAnchor = extending ? anchor : nil
+        // For a selection wider than the screen, reveal the moving endpoint.
+        textView.scrollRangeToVisible(NSRange(location: toEnd ? decoder.utf16Count : 0, length: 0))
+        reloadWork?.cancel()
     }
 
     fileprivate var canChangeSelectedText: Bool {
@@ -1263,6 +1325,18 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
            localUTF16RangeToGlobalBytes(textView.selectedRange()) != selectionOutsideViewport.clamped(to: viewportRange) {
             self.selectionOutsideViewport = nil
         }
+        // Native Shift+Arrow may precede a whole-document extension.
+        // The shared endpoint of the old and new ranges is the anchor.
+        if selectionOutsideViewport == nil {
+            let current = selectedGlobalByteRange
+            selectionAnchor = nil
+            if !current.isEmpty,
+               let old = notification.userInfo?["NSOldSelectedCharacterRange"] as? NSValue,
+               let prior = localUTF16RangeToGlobalBytes(old.rangeValue) {
+                if prior.lowerBound == current.lowerBound { selectionAnchor = current.lowerBound }
+                else if prior.upperBound == current.upperBound { selectionAnchor = current.upperBound }
+            }
+        }
         textView.needsDisplay = true
         updateSelectionStatus()
     }
@@ -1289,9 +1363,67 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
         return (viewportRange.lowerBound + Int64(localLower))..<(viewportRange.lowerBound + Int64(localUpper))
     }
 
+    /// Resolve only on Command-click. Opening a JSON document or typing in it
+    /// never scans the viewport for links or adds attributes to editable text.
+    func jsonWebLink(at point: NSPoint, modifiers: NSEvent.ModifierFlags) -> URL? {
+        guard modifiers.intersection([.command, .shift, .option, .control]) == .command,
+              let delegate = editorDelegate, delegate.editorSyntaxFileType.hasJSONTree,
+              !isApplyingSnapshot, !isCommittingEdit, !textView.hasMarkedText(),
+              let layout = textView.layoutManager, let container = textView.textContainer else { return nil }
+
+        let local = NSPoint(x: point.x - textView.textContainerOrigin.x,
+                            y: point.y - textView.textContainerOrigin.y)
+        let glyph = layout.glyphIndex(for: local, in: container)
+        // TextKit returns the nearest glyph even in the blank margin.
+        guard glyph < layout.numberOfGlyphs,
+              layout.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1),
+                                  in: container).contains(local) else { return nil }
+        let index = layout.characterIndexForGlyph(at: glyph)
+        let byte = viewportRange.lowerBound + Int64(decoder.byteOffset(forUTF16Offset: index, bias: .leading))
+
+        // A wrapped line can span several 8 KiB windows. Read enough context
+        // for a complete JSON string and never follow a clipped URL prefix.
+        let limit: Int64 = 64 * 1_024
+        let total = delegate.editorDocumentByteCount
+        guard byte < total else { return nil }
+        let lower = max(0, byte - limit)
+        let upper = byte + min(total - byte, limit)
+        guard let bytes = try? delegate.editorReadBytes(in: lower..<upper) else { return nil }
+        let hit = bytes.startIndex + Int(byte - lower)
+        guard bytes.indices.contains(hit) else { return nil }
+        func isQuote(_ i: Int) -> Bool {
+            guard bytes[i] == 0x22 else { return false }
+            var start = i
+            while start > bytes.startIndex, bytes[start - 1] == 0x5C { start -= 1 }
+            // An escape run crossing the read boundary is ambiguous.
+            return (start > bytes.startIndex || lower == 0) && (i - start).isMultiple(of: 2)
+        }
+        guard let open = bytes.indices[..<hit].last(where: isQuote),
+              let close = bytes.indices[hit...].first(where: isQuote), close > hit,
+              close - open + 1 <= limit,
+              let decoded = try? JSONDecoder().decode(String.self, from: bytes[open...close]) else { return nil }
+
+        // Each JSON escape contributes one UTF-16 unit, including each half
+        // of an escaped surrogate pair. A click anywhere in the escape hits it.
+        var cursor = open + 1
+        var utf16 = 0
+        while cursor < hit {
+            let byte = bytes[cursor]
+            if byte == 0x5C {
+                cursor += bytes[cursor + 1] == 0x75 ? 6 : 2
+                if cursor <= hit { utf16 += 1 }
+            } else {
+                if byte & 0xC0 != 0x80 { utf16 += byte >= 0xF0 ? 2 : 1 }
+                cursor += 1
+            }
+        }
+        return JSONWebLink.links(in: decoded).first { NSLocationInRange(utf16, $0.range) }?.url
+    }
+
     @discardableResult
     private func invalidateSyntaxAnalysis() -> UInt64 {
         syntaxGeneration &+= 1
+        highlightedRange = nil
         syntaxDebounceWork?.cancel()
         syntaxDebounceWork = nil
         syntaxCancellation?.cancel()
@@ -1313,6 +1445,14 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
         }
         syntaxDebounceWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.06, execute: work)
+    }
+
+    private func refreshVisibleSyntaxIfNeeded(_ visible: Range<Int64>) {
+        guard let highlightedRange, !isApplyingSnapshot, !isSynchronizingTextGeometry,
+              visible.lowerBound < highlightedRange.lowerBound || visible.upperBound > highlightedRange.upperBound else {
+            return
+        }
+        requestSyntaxAnalysis(debounced: true)
     }
 
     private func startSyntaxAnalysis(generation: UInt64) {
@@ -1340,6 +1480,7 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
             decoder: decoder,
             snapshot: snapshot,
             baseByteOffset: viewportRange.lowerBound,
+            visibleRange: visibleGlobalByteRange,
             documentByteCount: editorDelegate.editorDocumentByteCount,
             fileType: editorDelegate.editorSyntaxFileType,
             limits: limits
@@ -1362,6 +1503,10 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
               output.baseByteOffset == viewportRange.lowerBound,
               output.viewportData.count == sourceBytes.count else { return }
         syntaxCancellation = nil
+        highlightedRange = output.highlightedRange
+        // The clip may have moved while this result was being prepared.
+        refreshVisibleSyntaxIfNeeded(visibleGlobalByteRange)
+        guard output.generation == syntaxGeneration else { return }
         editorDelegate?.editorDidDiscoverStructure(
             folds: output.folds,
             viewportData: output.viewportData,
@@ -1458,6 +1603,7 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
         let visible = visibleGlobalByteRange
         updateVirtualScroller(visibleOffset: visible.lowerBound)
         editorDelegate?.editorDidExpose(byteRange: visible)
+        refreshVisibleSyntaxIfNeeded(visible)
         scheduleRecenterIfNeeded(forceWhenOversized: false)
     }
 
@@ -1468,36 +1614,36 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
         let total = editorDelegate?.editorDocumentByteCount ?? 0
         guard viewportRange.lowerBound > 0 || viewportRange.upperBound < total else { return }
         let visible = visibleGlobalByteRange
-        let viewportBytes = max(1, viewportRange.count)
-        let lowerFraction = Double(max(0, visible.lowerBound - viewportRange.lowerBound))
-            / Double(viewportBytes)
-        let upperFraction = Double(max(0, visible.upperBound - viewportRange.lowerBound))
-            / Double(viewportBytes)
-        let nearEdge = lowerFraction < Self.recenterThreshold
-            || upperFraction > 1 - Self.recenterThreshold
-        guard nearEdge || forceWhenOversized else { return }
+        let margin = Int64(Double(viewportRange.count) * Self.recenterThreshold)
+        let canMoveUp = viewportRange.lowerBound > 0
+            && visible.lowerBound - viewportRange.lowerBound < margin
+        let canMoveDown = viewportRange.upperBound < total
+            && viewportRange.upperBound - visible.upperBound < margin
+        guard canMoveUp || canMoveDown || forceWhenOversized else { return }
 
-        let current = visible.lowerBound
-        if current <= viewportRange.lowerBound + 8, viewportRange.lowerBound == 0 { return }
-        if current >= viewportRange.upperBound - 8,
-           viewportRange.upperBound >= editorDelegate?.editorDocumentByteCount ?? 0 { return }
-
+        // Reuse the pending handoff during wheel momentum. Restarting its
+        // timer on every event makes a long scroll stall at the window edge.
+        if !forceWhenOversized, let reloadWork, !reloadWork.isCancelled { return }
         reloadWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            let selection = self.selectedGlobalByteRange
+            self.reloadWork = nil
+            let current = self.visibleGlobalByteRange
+            guard forceWhenOversized
+                || (canMoveUp && current.lowerBound - self.viewportRange.lowerBound < margin)
+                || (canMoveDown && self.viewportRange.upperBound - current.upperBound < margin) else { return }
             self.loadViewport(
-                centeredAt: current,
-                preferredSelection: selection,
+                centeredAt: current.lowerBound,
+                preferredSelection: self.selectedGlobalByteRange,
                 preserving: ViewportScrollAnchor(
-                    byteOffset: current,
+                    byteOffset: current.lowerBound,
                     screenOffset: 0,
-                    horizontalOffset: rememberedHorizontalOffset
+                    horizontalOffset: self.rememberedHorizontalOffset
                 )
             )
         }
         reloadWork = work
-        let delay = usesWrappedLongLineViewport ? 0.15 : 0.04
+        let delay = usesWrappedLongLineViewport ? 0.15 : 0.016
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
@@ -1539,7 +1685,9 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
             isApplyingSnapshot = true
             scrollGlobalByteOffset(offset, verticalFraction: 0.5)
             isApplyingSnapshot = false
-            updateVirtualScroller(visibleOffset: visibleGlobalByteRange.lowerBound)
+            let visible = visibleGlobalByteRange
+            updateVirtualScroller(visibleOffset: visible.lowerBound)
+            refreshVisibleSyntaxIfNeeded(visible)
             return
         }
 
@@ -1570,6 +1718,26 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
 @MainActor
 private final class DocumentSelectionTextView: NSTextView {
     weak var virtualEditor: VirtualTextEditorView?
+
+    override func moveToBeginningOfDocument(_ sender: Any?) {
+        guard let virtualEditor else { super.moveToBeginningOfDocument(sender); return }
+        virtualEditor.moveToDocumentBoundary(toEnd: false, extending: false)
+    }
+
+    override func moveToEndOfDocument(_ sender: Any?) {
+        guard let virtualEditor else { super.moveToEndOfDocument(sender); return }
+        virtualEditor.moveToDocumentBoundary(toEnd: true, extending: false)
+    }
+
+    override func moveToBeginningOfDocumentAndModifySelection(_ sender: Any?) {
+        guard let virtualEditor else { super.moveToBeginningOfDocumentAndModifySelection(sender); return }
+        virtualEditor.moveToDocumentBoundary(toEnd: false, extending: true)
+    }
+
+    override func moveToEndOfDocumentAndModifySelection(_ sender: Any?) {
+        guard let virtualEditor else { super.moveToEndOfDocumentAndModifySelection(sender); return }
+        virtualEditor.moveToDocumentBoundary(toEnd: true, extending: true)
+    }
 
     override func selectAll(_ sender: Any?) {
         guard let virtualEditor else { super.selectAll(sender); return }
@@ -1608,6 +1776,12 @@ private final class DocumentSelectionTextView: NSTextView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        if event.clickCount == 1, event.modifierFlags.contains(.command),
+           let url = virtualEditor?.jsonWebLink(at: convert(event.locationInWindow, from: nil),
+                                                modifiers: event.modifierFlags) {
+            if !NSWorkspace.shared.open(url) { NSSound.beep() }
+            return
+        }
         // Clicking the same projected insertion point need not trigger an
         // NSTextView selection notification. The click still cancels a
         // prior off-screen selection before a subsequent destructive edit.
@@ -1725,7 +1899,8 @@ private final class ViewportLineNumberRuler: NSRulerView {
         NSBezierPath(rect: bounds).addClip()
         defer { NSGraphicsContext.restoreGraphicsState() }
 
-        guard let textView = scrollView?.documentView as? NSTextView,
+        guard let textView = scrollView?.documentView as? DocumentSelectionTextView,
+              let decoder = textView.virtualEditor?.decoder,
               let layoutManager = textView.layoutManager,
               let textContainer = textView.textContainer else { return }
 
@@ -1742,18 +1917,11 @@ private final class ViewportLineNumberRuler: NSRulerView {
         let glyphRange = layoutManager.glyphRange(forBoundingRect: visibleRect, in: textContainer)
         let characterRange = layoutManager.characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
         let string = textView.string as NSString
-        var line = viewportStartLine
-        if characterRange.location > 0 {
-            let prefix = NSRange(location: 0, length: min(characterRange.location, string.length))
-            string.enumerateSubstrings(in: prefix, options: [.byLines, .substringNotRequired]) { _, _, enclosing, _ in
-                if NSMaxRange(enclosing) <= NSMaxRange(prefix) { line += 1 }
-            }
-        }
-
         var location = characterRange.location
         if location > 0 {
             location = string.lineRange(for: NSRange(location: location, length: 0)).location
         }
+        var line = viewportStartLine + Int64(decoder.lineBreakCount(beforeUTF16Offset: location))
         let end = min(string.length, NSMaxRange(characterRange) + 1)
         while location <= end, location < string.length {
             let lineRange = string.lineRange(for: NSRange(location: location, length: 0))
@@ -1792,12 +1960,13 @@ private final class ViewportLineNumberRuler: NSRulerView {
     }
 }
 
-private struct ViewportUTF8Map: Sendable {
+struct ViewportUTF8Map: Sendable {
     enum Bias: Sendable { case leading, trailing }
 
     struct Checkpoint: Sendable {
         let byte: Int
         let utf16: Int
+        let lineBreaks: Int
     }
 
     let data: Data
@@ -1808,25 +1977,27 @@ private struct ViewportUTF8Map: Sendable {
     init(data: Data) {
         self.data = data
         self.text = String(decoding: data, as: UTF8.self)
-        var built: [Checkpoint] = [Checkpoint(byte: 0, utf16: 0)]
+        var built: [Checkpoint] = [Checkpoint(byte: 0, utf16: 0, lineBreaks: 0)]
         built.reserveCapacity(max(1, data.count / 2_048))
         var byte = 0
         var utf16 = 0
+        var lineBreaks = 0
         var nextCheckpoint = 2_048
         data.withUnsafeBytes { raw in
             let bytes = raw.bindMemory(to: UInt8.self)
             while byte < bytes.count {
                 let decoded = Self.decode(bytes, at: byte)
+                if Self.endsLine(decoded.scalar, at: byte, in: bytes) { lineBreaks += 1 }
                 byte += decoded.length
                 utf16 += decoded.scalar > 0xFFFF ? 2 : 1
                 if byte >= nextCheckpoint {
-                    built.append(Checkpoint(byte: byte, utf16: utf16))
+                    built.append(Checkpoint(byte: byte, utf16: utf16, lineBreaks: lineBreaks))
                     nextCheckpoint = byte + 2_048
                 }
             }
         }
         if built.last?.byte != data.count {
-            built.append(Checkpoint(byte: data.count, utf16: utf16))
+            built.append(Checkpoint(byte: data.count, utf16: utf16, lineBreaks: lineBreaks))
         }
         self.checkpoints = built
         self.utf16Count = (text as NSString).length
@@ -1834,6 +2005,7 @@ private struct ViewportUTF8Map: Sendable {
 
     func byteOffset(forUTF16Offset requested: Int, bias: Bias) -> Int {
         let target = min(max(0, requested), utf16Count)
+        if data.count == utf16Count { return target }
         let checkpoint = checkpoint(atOrBeforeUTF16Offset: target)
         var byte = checkpoint.byte
         var utf16 = checkpoint.utf16
@@ -1856,6 +2028,7 @@ private struct ViewportUTF8Map: Sendable {
 
     func utf16Offset(forByteOffset requested: Int, bias: Bias) -> Int {
         let target = min(max(0, requested), data.count)
+        if data.count == utf16Count { return target }
         let checkpoint = checkpoint(atOrBeforeByteOffset: target)
         var byte = checkpoint.byte
         var utf16 = checkpoint.utf16
@@ -1873,6 +2046,36 @@ private struct ViewportUTF8Map: Sendable {
             }
         }
         return min(utf16Count, utf16)
+    }
+
+    // Count only the fragment since the preceding checkpoint, even when
+    // scrolling near the end of a viewport containing thousands of lines.
+    func lineBreakCount(beforeUTF16Offset requested: Int) -> Int {
+        let target = min(max(0, requested), utf16Count)
+        let checkpoint = checkpoint(atOrBeforeUTF16Offset: target)
+        var lines = checkpoint.lineBreaks
+        var byte = checkpoint.byte
+        var utf16 = checkpoint.utf16
+        data.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            while byte < bytes.count, utf16 < target {
+                let decoded = Self.decode(bytes, at: byte)
+                if Self.endsLine(decoded.scalar, at: byte, in: bytes) { lines += 1 }
+                byte += decoded.length
+                utf16 += decoded.scalar > 0xFFFF ? 2 : 1
+            }
+        }
+        return lines
+    }
+
+    // Match NSString.lineRange, counting CRLF only at the LF even when
+    // the two bytes fall on opposite sides of a checkpoint.
+    private static func endsLine(_ scalar: UInt32, at byte: Int, in bytes: UnsafeBufferPointer<UInt8>) -> Bool {
+        switch scalar {
+        case 0x0A, 0x85, 0x2028, 0x2029: return true
+        case 0x0D: return byte + 1 == bytes.count || bytes[byte + 1] != 0x0A
+        default: return false
+        }
     }
 
     private func checkpoint(atOrBeforeUTF16Offset target: Int) -> Checkpoint {

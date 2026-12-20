@@ -162,12 +162,7 @@ public enum StreamingUnicodeTranscoder {
         )
         try snapshot.forEachByteSlice { bytes in
             if cancellation?.isCancelled == true { throw CancellationError() }
-            try decoder.consume(
-                bytes,
-                startingAt: sourceOffset,
-                cancellation: cancellation,
-                emit: { _ in }
-            )
+            try decoder.validateUTF8(bytes, startingAt: sourceOffset, cancellation: cancellation)
             sourceOffset += Int64(bytes.count)
             progress?(
                 UnicodeTranscodingProgress(
@@ -751,6 +746,31 @@ private struct StreamingUnicodeScalarDecoder {
         self.encoding = encoding
         pendingUTF8.reserveCapacity(4)
         pendingCodeUnitBytes.reserveCapacity(4)
+    }
+
+    /// Validation emits nothing. Skip complete ASCII blocks only if the
+    /// preceding block did not end partway through a multibyte scalar.
+    mutating func validateUTF8(
+        _ bytes: UnsafeRawBufferPointer,
+        startingAt baseOffset: Int64,
+        cancellation: CancellationToken?
+    ) throws {
+        for start in stride(from: 0, to: bytes.count, by: 4_096) {
+            if cancellation?.isCancelled == true { throw CancellationError() }
+            let end = min(start + 4_096, bytes.count)
+            var offset = start
+            if pendingUTF8.isEmpty {
+                var bits = SIMD16<UInt8>.zero
+                while offset + 16 <= end {
+                    bits |= bytes.loadUnaligned(fromByteOffset: offset, as: SIMD16<UInt8>.self)
+                    offset += 16
+                }
+                if any(bits .>= 0x80) { offset = start }
+            }
+            for index in offset..<end {
+                try consumeUTF8(bytes[index], offset: baseOffset + Int64(index), emit: { _ in })
+            }
+        }
     }
 
     mutating func consume(

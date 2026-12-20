@@ -1434,6 +1434,9 @@ extension DocumentSnapshot {
         var nextCancellationCheck: Int64 = 0
         var nextProgress = options.progressIntervalByteCount
         var stopReason = SearchStopReason.completed
+        // A rejected whole word may end with the start of the next match.
+        let retainedMatchPrefix = options.allowsOverlappingMatches || options.matchesWholeWords
+            ? prefix[pattern.count - 1] : 0
         var pendingWholeWordMatch: SearchMatch?
         let historySize = pattern.count + 1
         var byteHistory = options.matchesWholeWords
@@ -1459,14 +1462,15 @@ extension DocumentSnapshot {
                 || byte >= 0x80
         }
 
-        func emitPendingWholeWordMatch(before rightByte: UInt8?) throws {
-            guard let match = pendingWholeWordMatch else { return }
+        func emitPendingWholeWordMatch(before rightByte: UInt8?) throws -> Bool {
+            guard let match = pendingWholeWordMatch else { return false }
             pendingWholeWordMatch = nil
-            guard !isWordByte(rightByte) else { return }
+            guard !isWordByte(rightByte) else { return false }
             matchesFound += 1
             guard try matchHandler(match) else {
                 throw SearchInterruption.stopped
             }
+            return true
         }
 
         progress?(SearchProgress(
@@ -1520,7 +1524,9 @@ extension DocumentSnapshot {
                     let byte = bytes[index]
                     index += 1
                     if options.matchesWholeWords {
-                        try emitPendingWholeWordMatch(before: byte)
+                        if try emitPendingWholeWordMatch(before: byte), !options.allowsOverlappingMatches {
+                            matchedBytes = 0
+                        }
                         byteHistory[Int(processed % Int64(historySize))] = byte
                     }
 
@@ -1555,15 +1561,13 @@ extension DocumentSnapshot {
                                 throw SearchInterruption.stopped
                             }
                         }
-                        matchedBytes = options.allowsOverlappingMatches
-                            ? prefix[matchedBytes - 1]
-                            : 0
+                        matchedBytes = retainedMatchPrefix
                     }
 
                 }
             }
             if options.matchesWholeWords {
-                try emitPendingWholeWordMatch(before: byteAfterRange)
+                _ = try emitPendingWholeWordMatch(before: byteAfterRange)
             }
         } catch SearchInterruption.cancelled {
             stopReason = .cancelled
@@ -1748,7 +1752,7 @@ extension DocumentSnapshot {
                     return nil
                 }
                 let utf8Index = text.utf8.index(text.utf8.startIndex, offsetBy: relative)
-                return utf8Index.samePosition(in: text)
+                return utf8Index.samePosition(in: text.unicodeScalars)
             }
 
             let enumerationStart = max(searchCursor, primaryStart)
@@ -1926,7 +1930,7 @@ extension DocumentSnapshot {
                 return nil
             }
             let utf8Index = text.utf8.index(text.utf8.startIndex, offsetBy: relative)
-            return utf8Index.samePosition(in: text)
+            return utf8Index.samePosition(in: text.unicodeScalars)
         }
 
         guard let lowerIndex = stringIndex(atByteOffset: range.lowerBound),

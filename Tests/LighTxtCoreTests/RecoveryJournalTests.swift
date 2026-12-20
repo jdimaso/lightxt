@@ -449,6 +449,44 @@ final class RecoveryJournalTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: base), Data("source".utf8))
     }
 
+    func testChangedBaseOnlyOffersVerifiedCheckpointAsUntitled() throws {
+        let base = try makeFile(named: "original.txt", contents: Data("original".utf8))
+        let store = RecoveryStore(rootURL: recoveryRoot)
+        let deltaOnly = try store.createJournal(for: base)
+        try deltaOnly.record(.init(byteRange: 8..<8, replacement: Data("!".utf8)))
+        deltaOnly.close()
+        let journal = try store.createJournal(for: base)
+        let engine = try FileBackedPieceTable(opening: base)
+        try engine.insert(utf8: "!", at: 8)
+        try journal.checkpoint(engine.snapshot(), metadata: .init())
+        try journal.record(.init(byteRange: 9..<9, replacement: Data("?".utf8)))
+        journal.close()
+        try Data("replacement".utf8).write(to: base, options: .atomic)
+
+        let candidates = try store.recoveryCandidates()
+        XCTAssertEqual(candidates.map(\.identifier), [journal.identifier])
+        let candidate = try XCTUnwrap(candidates.first)
+        XCTAssertTrue(candidate.requiresUntitledRecovery)
+        XCTAssertThrowsError(try store.recover(identifier: deltaOnly.identifier, asUntitled: true))
+        let result = try store.recover(identifier: candidate.identifier, asUntitled: true)
+        XCTAssertNil(result.engine.documentURL)
+        XCTAssertThrowsError(try result.engine.save())
+        XCTAssertEqual(try result.engine.snapshot().materializedData(), Data("original!?".utf8))
+        XCTAssertTrue(result.engine.undo())
+        XCTAssertEqual(try result.engine.snapshot().materializedData(), Data("original!".utf8))
+        XCTAssertFalse(result.engine.canUndo, "Undo must not expose an empty placeholder")
+        result.close()
+        XCTAssertEqual(try Data(contentsOf: base), Data("replacement".utf8))
+
+        let files = try FileManager.default.contentsOfDirectory(
+            at: entryDirectory(journal.identifier), includingPropertiesForKeys: nil
+        )
+        let checkpoint = try XCTUnwrap(files.first { $0.lastPathComponent.hasPrefix("checkpoint-") })
+        try Data("corrupt".utf8).write(to: checkpoint, options: .atomic)
+        XCTAssertTrue(try store.recoveryCandidates().isEmpty)
+        XCTAssertThrowsError(try store.recover(identifier: journal.identifier, asUntitled: true))
+    }
+
     func testCheckpointRebasesOnSavedDestinationWithNewerUnsavedEdits() throws {
         let first = try makeFile(named: "original.txt", contents: Data("first".utf8))
         let saved = try makeFile(named: "saved.txt", contents: Data("saved".utf8))

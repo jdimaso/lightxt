@@ -384,6 +384,8 @@ public nonisolated final class DocumentSnapshot: @unchecked Sendable {
 public nonisolated final class FileBackedPieceTable: @unchecked Sendable {
     public struct Configuration: Sendable {
         public var maximumUndoLevels: Int
+        /// Controls ordinary saves. Changing destinations always rebases so
+        /// future reads and undo cannot depend on the previous pathname.
         public var rebaseAfterSave: Bool
         public var durableSaves: Bool
         /// Total edit payload admitted to heap memory between rebases. Once the
@@ -431,6 +433,13 @@ public nonisolated final class FileBackedPieceTable: @unchecked Sendable {
     private let lock = NSLock()
     private let configuration: Configuration
     private var state: State?
+    private var activeSaveDestination: URL?
+
+    /// Read only under the document lock. Ordinary saves may accept new
+    /// revisions. Save As must leave no live pieces depending on the old URL.
+    private var isChangingDestination: Bool {
+        activeSaveDestination != nil && activeSaveDestination != state?.documentURL
+    }
 
     public init(opening url: URL, configuration: Configuration = .init()) throws {
         self.configuration = configuration
@@ -489,6 +498,19 @@ public nonisolated final class FileBackedPieceTable: @unchecked Sendable {
         withLock { state?.diskFingerprint.map(RecoveryBaseFingerprint.init) }
     }
 
+    /// This is the revision actually adopted by the engine, even when another
+    /// writer has replaced the path since it was opened or saved.
+    var pinnedFileState: ExternalFileState? {
+        withLock {
+            guard let stamp = state?.diskFingerprint else { return nil }
+            return ExternalFileState(
+                identity: .init(device: stamp.device, inode: stamp.inode),
+                byteCount: stamp.byteCount,
+                modificationTime: .init(seconds: stamp.modifiedSeconds, nanoseconds: stamp.modifiedNanoseconds)
+            )
+        }
+    }
+
     public var byteCount: Int64 {
         withLock { treeByteCount(state?.root) }
     }
@@ -498,11 +520,11 @@ public nonisolated final class FileBackedPieceTable: @unchecked Sendable {
     }
 
     public var canUndo: Bool {
-        withLock { !(state?.undoRoots.isEmpty ?? true) }
+        withLock { !isChangingDestination && !(state?.undoRoots.isEmpty ?? true) }
     }
 
     public var canRedo: Bool {
-        withLock { !(state?.redoRoots.isEmpty ?? true) }
+        withLock { !isChangingDestination && !(state?.redoRoots.isEmpty ?? true) }
     }
 
     public var hasUnsavedChanges: Bool {
@@ -591,6 +613,7 @@ public nonisolated final class FileBackedPieceTable: @unchecked Sendable {
         if cancellation?() == true { throw CancellationError() }
         try withLock {
             guard var current = state else { throw LighTxtCoreError.documentClosed }
+            guard !isChangingDestination else { throw LighTxtCoreError.saveInProgress }
             if cancellation?() == true { throw CancellationError() }
             if let captured,
                !rootsAreIdentical(current.root, captured.root) {
@@ -731,11 +754,13 @@ public nonisolated final class FileBackedPieceTable: @unchecked Sendable {
     func installBulkRewrite(
         _ rewrittenMapping: MemoryMappedFile,
         replacing captured: DocumentSnapshot,
+        recordUndo: Bool = true,
         cancellation: (@Sendable () -> Bool)? = nil
     ) throws {
         if cancellation?() == true { throw CancellationError() }
         try withLock {
             guard var current = state else { throw LighTxtCoreError.documentClosed }
+            guard !isChangingDestination else { throw LighTxtCoreError.saveInProgress }
             if cancellation?() == true { throw CancellationError() }
             guard rootsAreIdentical(current.root, captured.root) else {
                 throw LighTxtCoreError.documentChangedDuringBulkOperation
@@ -761,7 +786,7 @@ public nonisolated final class FileBackedPieceTable: @unchecked Sendable {
             // cancellation observed before it publishes no document state.
             if cancellation?() == true { throw CancellationError() }
 
-            if configuration.maximumUndoLevels > 0 {
+            if recordUndo, configuration.maximumUndoLevels > 0 {
                 current.undoRoots.append(current.root)
                 if current.undoRoots.count > configuration.maximumUndoLevels {
                     current.undoRoots.removeFirst(
@@ -779,7 +804,7 @@ public nonisolated final class FileBackedPieceTable: @unchecked Sendable {
     @discardableResult
     public func undo() -> Bool {
         withLock {
-            guard var current = state, let previous = current.undoRoots.popLast() else {
+            guard !isChangingDestination, var current = state, let previous = current.undoRoots.popLast() else {
                 return false
             }
             current.redoRoots.append(current.root)
@@ -793,7 +818,7 @@ public nonisolated final class FileBackedPieceTable: @unchecked Sendable {
     @discardableResult
     public func redo() -> Bool {
         withLock {
-            guard var current = state, let next = current.redoRoots.popLast() else {
+            guard !isChangingDestination, var current = state, let next = current.redoRoots.popLast() else {
                 return false
             }
             current.undoRoots.append(current.root)
@@ -899,7 +924,13 @@ public nonisolated final class FileBackedPieceTable: @unchecked Sendable {
         cancellation: CancellationToken?,
         progress: ((SaveProgress) -> Void)?
     ) throws {
-        let captured = try snapshot()
+        let captured = try withLock {
+            guard let state else { throw LighTxtCoreError.documentClosed }
+            guard activeSaveDestination == nil else { throw LighTxtCoreError.saveInProgress }
+            activeSaveDestination = target
+            return DocumentSnapshot(root: state.root, mapping: state.mapping, revision: state.revision)
+        }
+        defer { withLock { activeSaveDestination = nil } }
         let savedMapping = try StreamingFileWriter.write(
             snapshot: captured,
             to: target,
@@ -923,7 +954,7 @@ public nonisolated final class FileBackedPieceTable: @unchecked Sendable {
             current.diskFingerprint = savedMapping.fingerprint
 
             if rootsAreIdentical(current.root, captured.root) {
-                if configuration.rebaseAfterSave {
+                if configuration.rebaseAfterSave || isChangingDestination {
                     let newRoot: PieceNode?
                     if savedMapping.byteCount == 0 {
                         newRoot = nil

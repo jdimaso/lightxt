@@ -28,7 +28,7 @@ class CSVRangeTableView: NSTableView {
         case rows(anchor: Int, baseline: IndexSet, removing: Bool)
     }
 
-    /// Parquet retains native row interaction. Both CSV presentations use spreadsheet interaction.
+    /// Row numbers still select full rows for table commands and exports.
     var cellMode = false {
         didSet {
             if cellMode != oldValue { clearCellRange() }
@@ -38,6 +38,8 @@ class CSVRangeTableView: NSTableView {
     var canBeginSelection: (() -> Bool)?
     var activateCell: ((Cell) -> Bool)?
     var rangeChanged: ((IndexSet, [Int]) -> Void)?
+    var copySelection: (() -> Void)?
+    var selectsWholeRowsOnSelectAll = false
     var cellFocusChanged: (() -> Void)?
     private var anchorCell: Cell?
     private(set) var focusCell: Cell?
@@ -86,6 +88,7 @@ class CSVRangeTableView: NSTableView {
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard let target = super.hitTest(point) else { return nil }
         guard cellMode else { return target }
+        if target is NSButton { return target } // Nested Parquet disclosure buttons.
         // Once editing starts, TextKit owns selection, insertion, and mouse tracking inside its field.
         if let editor = window?.firstResponder as? NSTextView, editor.isFieldEditor,
            target === editor || target.isDescendant(of: editor) { return target }
@@ -93,13 +96,15 @@ class CSVRangeTableView: NSTableView {
     }
 
     override func selectAll(_ sender: Any?) {
-        guard cellMode, selectedRowIndexes.isEmpty else { super.selectAll(sender); return }
+        guard cellMode, !selectsWholeRowsOnSelectAll, selectedRowIndexes.isEmpty else { super.selectAll(sender); return }
         let columns = dataColumns
         guard let first = columns.first, let last = columns.last, numberOfRows > 0 else { return }
         anchorCell = Cell(row: 0, column: first)
         focusCell = nil
         selectCell(Cell(row: numberOfRows - 1, column: last), extending: true)
     }
+
+    @objc func copy(_ sender: Any?) { copySelection?() }
 
     override func mouseDown(with event: NSEvent) {
         guard cellMode else { super.mouseDown(with: event); return }
@@ -239,11 +244,27 @@ final class CSVAnalysisBar: NSView {
         let fields: [CSVAnalysisField]
         let rowCount: Int64
         let scan: CSVAnalysisScan
+        var orderedScan: CSVAnalysisScan?
+        var copyHeaders: (@Sendable ([Int]) throws -> [String])?
+        var canCopy = true
+        var originalURL: URL?
+        var numericColumns: Set<Int>?
+        var nativePivot: NativePivotQuery?
+
+        init(title: String, fields: [CSVAnalysisField], rowCount: Int64, scan: @escaping CSVAnalysisScan) {
+            self.title = title
+            self.fields = fields
+            self.rowCount = rowCount
+            self.scan = scan
+        }
     }
     var source: ((_ forPivot: Bool) throws -> Source)?
     var physicalColumn: ((Int) -> Int?)?
     private weak var table: CSVRangeTableView?
     private let pivot = NSButton(title: "PivotViz…", target: nil, action: nil)
+    private let copyMenu = NSPopUpButton(frame: .zero, pullsDown: true)
+    private var selectedRows = IndexSet()
+    private var selectedColumns: [Int] = []
     private let status = NSTextField(labelWithString: "")
     private var task: Task<Void, Never>?
     private var revision: UInt64 = 0
@@ -252,11 +273,15 @@ final class CSVAnalysisBar: NSView {
         super.init(frame: .zero)
         pivot.target = self
         pivot.action = #selector(openPivot)
-        pivot.toolTip = "Analyze the filtered CSV in a separate window"
+        pivot.toolTip = "Analyze the filtered table in a separate window"
+        copyMenu.addItems(withTitles: ["Copy", "Copy Cells", "Copy with Headers", "Save Selection as TSV…"])
+        copyMenu.target = self
+        copyMenu.action = #selector(copyMenuAction(_:))
+        copyMenu.isEnabled = false
         status.lineBreakMode = .byTruncatingTail
         status.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let stack = NSStackView(views: [pivot, status])
+        let stack = NSStackView(views: [pivot, copyMenu, status])
         stack.spacing = 12
         stack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
@@ -265,7 +290,7 @@ final class CSVAnalysisBar: NSView {
             stack.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -8),
             stack.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
-        setAccessibilityLabel("CSV analysis")
+        setAccessibilityLabel("Table analysis")
     }
 
     @available(*, unavailable)
@@ -277,18 +302,21 @@ final class CSVAnalysisBar: NSView {
         self.table = table
         table.isDataColumn = { [weak self] in self?.physicalColumn?($0) != nil }
         table.rangeChanged = { [weak self] in self?.update(rows: $0, columns: $1) }
+        table.copySelection = { [weak self] in self?.copySelectedCells() }
         NotificationCenter.default.addObserver(self, selector: #selector(columnsMoved),
             name: NSTableView.columnDidMoveNotification, object: table)
     }
 
     @objc private func columnsMoved() {
         if table?.focusCell != nil { reset() }
+        else { table?.synchronizeRowSelection() }
     }
     func reset() { table?.clearCellRange() }
     @objc func openPivot() {
         do {
             guard let source = try source?(true) else { return }
-            CSVPivotWindow.open(beside: window, title: source.title, fields: source.fields, rowCount: source.rowCount, scan: source.scan)
+            CSVPivotWindow.open(beside: window, title: source.title, fields: source.fields, rowCount: source.rowCount,
+                                scan: source.scan, nativePivot: source.nativePivot)
             message("")
         } catch { message(error.localizedDescription) }
     }
@@ -299,14 +327,78 @@ final class CSVAnalysisBar: NSView {
         status.setAccessibilityValue(text)
     }
 
+    @objc private func copyMenuAction(_ sender: NSPopUpButton) {
+        switch sender.indexOfSelectedItem {
+        case 1: copySelectedCells()
+        case 2: copySelectedCells(includingHeaders: true)
+        case 3:
+            guard let window else { return }
+            let panel = NSSavePanel()
+            panel.nameFieldStringValue = "Selection.tsv"
+            let version = revision
+            panel.beginSheetModal(for: window) { [weak self] response in
+                guard let self, self.revision == version, response == .OK, let url = panel.url else { return }
+                do { self.copySelectedCells(includingHeaders: true, destination: try .init(url)) }
+                catch { self.message(error.localizedDescription) }
+            }
+        default: break
+        }
+    }
+
+    func selectedText(includingHeaders: Bool = false, destination: TabularSelection.Destination? = nil) async throws -> String {
+        guard !selectedRows.isEmpty, !selectedColumns.isEmpty, let source = try source?(false) else {
+            throw CSVAnalysisError("Select cells to copy.")
+        }
+        guard source.canCopy else {
+            throw CSVAnalysisError("Verify the source text encoding before copying or saving cells.")
+        }
+        let names = Dictionary(uniqueKeysWithValues: source.fields.map { ($0.id, $0.name) })
+        let headers = source.copyHeaders ?? { columns in columns.map { names[$0] ?? "" } }
+        let selection = TabularSelection(columns: selectedColumns, rows: selectedRows,
+            headers: includingHeaders ? headers : nil, scan: source.orderedScan ?? source.scan)
+        return try await selection.write(to: destination, originalURL: source.originalURL)
+    }
+
+    private func copySelectedCells(includingHeaders: Bool = false, destination: TabularSelection.Destination? = nil) {
+        task?.cancel()
+        revision &+= 1
+        let version = revision
+        let clipboardVersion = destination == nil ? NSPasteboard.general.changeCount : nil
+        message(destination == nil ? "Copying selection…" : "Saving selection…")
+        task = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let text = try await self.selectedText(includingHeaders: includingHeaders, destination: destination)
+                guard !Task.isCancelled, revision == version else { return }
+                if destination == nil {
+                    let board = NSPasteboard.general
+                    guard board.changeCount == clipboardVersion else {
+                        throw CSVAnalysisError("Another copy finished first. Copy this selection again.")
+                    }
+                    let item = NSPasteboardItem()
+                    item.setString(text, forType: .string)
+                    item.setString(text, forType: .tabularText)
+                    board.clearContents()
+                    guard board.writeObjects([item]) else { throw CSVAnalysisError("Could not write to the clipboard.") }
+                }
+                message(destination == nil ? "Selection copied" : "Selection saved")
+            } catch {
+                if !Task.isCancelled, revision == version { message(error.localizedDescription) }
+            }
+        }
+    }
+
     private func update(rows: IndexSet, columns: [Int]) {
         task?.cancel()
         revision &+= 1
+        selectedRows = rows
+        selectedColumns = columns.compactMap { physicalColumn?($0) }
+        copyMenu.isEnabled = !rows.isEmpty && !selectedColumns.isEmpty
         guard !rows.isEmpty, !columns.isEmpty else {
             message("")
             return
         }
-        let physical = columns.compactMap { physicalColumn?($0) }
+        let physical = selectedColumns
         let version = revision
         do {
             guard let source = try source?(false) else { return }
@@ -315,7 +407,8 @@ final class CSVAnalysisBar: NSView {
                 do {
                     // A drag can cross many rows within a single frame.
                     try await Task.sleep(for: .milliseconds(90))
-                    let result = try await CSVCellStatistics.calculate(columns: physical, rows: rows, scan: source.scan)
+                    let result = try await CSVCellStatistics.calculate(columns: physical, rows: rows, scan: source.scan,
+                                                                       numericColumns: source.numericColumns)
                     guard !Task.isCancelled, self?.revision == version else { return }
                     var parts = ["Cells \(result.cells.formatted())", "Filled \(result.filled.formatted())",
                                  "Numeric \(result.numeric.formatted())"]

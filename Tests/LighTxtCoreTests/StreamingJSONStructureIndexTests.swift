@@ -263,6 +263,90 @@ final class StreamingJSONStructureIndexTests: XCTestCase {
         }
     }
 
+    func testEscapedObjectKeysAgreeAcrossSIMDNative64AndSwift() throws {
+        for source in [
+            #"{"bad\q":42}"#,
+            #"{"bad\u00QQ":42}"#,
+            #"{"nested":[{"bad\q":{"ok":1}}]}"#
+        ] {
+            let data = Data(source.utf8)
+            for native64 in [false, true] {
+                let result = acceleratorResult(data, forceNative64: native64).result
+                XCTAssertEqual(result.status, UInt32(LighTxtJSONAcceleratorInvalidJSON), source)
+            }
+            let fallback = try makeIndex(source)
+            let reference = try makeIndex(source, configuration: .init(allowsAcceleratedValidJSON: false))
+            XCTAssertFalse(fallback.usedAcceleratedParser)
+            XCTAssertTrue(fallback.containsErrors)
+            let diagnostics = try fallback.diagnostics().diagnostics
+            XCTAssertEqual(diagnostics.first?.kind, .malformedStringEscape)
+            XCTAssertEqual(diagnostics, try reference.diagnostics().diagnostics)
+        }
+
+        let valid = #"{"foo\u0020bar":{"quote\"slash\\":[42]}}"#
+        XCTAssertEqual(forcedNative64Result(Data(valid.utf8)).result.status, UInt32(LighTxtJSONAcceleratorSuccess))
+        for accelerated in [false, true] {
+            let index = try makeIndex(valid, configuration: .init(allowsAcceleratedValidJSON: accelerated))
+            XCTAssertEqual(index.usedAcceleratedParser, accelerated)
+            XCTAssertFalse(index.containsErrors)
+            let object = try XCTUnwrap(index.children(of: index.documentRoot).nodes.first)
+            let child = try XCTUnwrap(index.children(of: object).nodes.first)
+            let array = try XCTUnwrap(index.children(of: child).nodes.first)
+            XCTAssertEqual(try index.preview(for: child).key, "foo bar")
+            XCTAssertEqual(try index.preview(for: array).key, "quote\"slash\\")
+        }
+    }
+
+    func testMalformedPrimitivesStayRawAndDoNotConsumeFollowingSiblings() throws {
+        let cases = [
+            "nul", "truex", "tru", "01", "1e+", "false0",
+            #""bad\q""#, #""bad\u00QQ""#, #""short\u12""#, "\"control\t\""
+        ]
+        for raw in cases {
+            let source = "{\"n\":" + raw + ",\"ok\":[null,true,1.2e-3,\"good\"]}"
+            let index = try makeIndex(source, configuration: .init(maximumStoredDiagnosticCount: 0))
+            let object = try XCTUnwrap(index.children(of: index.documentRoot).nodes.first)
+            XCTAssertTrue(object.containsErrors, raw)
+            let page = try index.children(of: object, limit: 1)
+            let node = try XCTUnwrap(page.nodes.first)
+            XCTAssertEqual(node.kind, .invalid, raw)
+            XCTAssertFalse(node.isComplete, raw)
+            XCTAssertTrue(node.containsErrors, raw)
+            XCTAssertEqual(node.byteRange, 5..<(5 + Int64(raw.utf8.count)), raw)
+            XCTAssertEqual(try index.preview(for: node).value, raw)
+            let cursor = try XCTUnwrap(page.nextCursor)
+            let sibling = try XCTUnwrap(index.children(of: object, cursor: cursor).nodes.first)
+            XCTAssertEqual(try index.preview(for: sibling).key, "ok")
+            XCTAssertEqual(try index.children(of: sibling).nodes.map(\.kind), [.null, .boolean, .number, .string])
+        }
+    }
+
+    func testStringPagingPreservesLexemeStateAcrossBoundedReads() throws {
+        let prefix = String(repeating: "a", count: 4_093)
+        let boundary = prefix + #"\u0041"# + String(repeating: "b", count: 4_090)
+        let source = "[\"" + boundary + "🌱\",\"bad\\q\",\"ok\",\"unfinished\\\""
+        let index = try makeIndex(source, configuration: .init(lazyReadByteCount: 4_096, maximumResidentSourceByteCount: 0))
+        let array = try XCTUnwrap(index.children(of: index.documentRoot).nodes.first)
+        let children = try index.children(of: array).nodes
+        guard children.count == 4 else { return XCTFail("A malformed string consumed a sibling.") }
+        XCTAssertEqual(children.map(\.kind), [.string, .invalid, .string, .invalid])
+        XCTAssertEqual(children.map(\.isComplete), [true, false, true, false])
+        XCTAssertEqual(try index.preview(for: children[0], maximumByteCount: 16_384).value,
+                       prefix + "A" + String(repeating: "b", count: 4_090) + "🌱")
+        XCTAssertEqual(try index.preview(for: children[3]).value, "\"unfinished\\\"")
+        XCTAssertEqual(children[3].byteRange.upperBound, Int64(source.utf8.count))
+    }
+
+    func testInvalidUTF8BeforeQuoteLeavesFollowingValueReadable() throws {
+        let data = Data([0x5b, 0x22, 0xe2, 0x22, 0x2c, 0x31, 0x5d])
+        let index = try makeIndex(data)
+        let array = try XCTUnwrap(index.children(of: index.documentRoot).nodes.first)
+        let page = try index.children(of: array)
+        XCTAssertEqual(page.nodes.map(\.kind), [.invalid, .number])
+        XCTAssertEqual(page.nodes.map(\.byteRange), [1..<4, 5..<6])
+        XCTAssertEqual(try index.diagnostics().diagnostics.first?.kind, .invalidUTF8)
+    }
+
     func testForcedNative64RejectsEveryMalformedLexicalAndStructuralClass() throws {
         let malformed = [
             "", " ", "[", "{", "]", "}", "[,]", "[,1]", "[1,]", "[1 2]",
