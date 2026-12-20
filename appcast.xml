@@ -9,6 +9,27 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
         <description>Secure LighTxt application updates</description>
         <language>en</language>
         <item>
+            <title>3.0</title>
+            <pubDate>Sat, 19 Dec 2026 22:42:26 -0500</pubDate>
+            <link>https://github.com/jdimaso/lightxt</link>
+            <sparkle:version>18</sparkle:version>
+            <sparkle:shortVersionString>3.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <description sparkle:format="markdown"><![CDATA[# LighTxt 3.0
+
+- **Scroll through long Markdown files faster.** Preview prepares the next section as you read and keeps your place when it appears.
+- **Open links in JSON and JSON Lines.** Click or Command-click an underlined web address in the tree or an array table. In Source, Command-click the address. Even a shortened label opens the full URL in your default browser.
+- **Explore JSON arrays as tables.** Right-click an array and choose **Open Array as Table…** to pick fields, inspect nested values, or jump back to Source. Use **Export Complete JSON Value…** to save a value exactly as it appears in the document.
+- **Analyze Parquet files with PivotViz.** Group and chart the filtered rows, or select cells to see totals, averages, and other statistics.
+- **Copy a range from CSV or Parquet.** Drag across cells and press Command-C to paste them into a spreadsheet. You can include column headers or save larger selections as TSV.
+- **Catch extra CSV fields before export.** LighTxt warns you when a row has more fields than the grid shows. Choose **Export Visible Columns Only** to leave out the extra fields.
+- **Recover work when the original file is missing or has changed.** If a complete recovery checkpoint is available, choose **Recover as Untitled** and save a new copy.
+
+This release also improves scrolling in Source, fixes missed search matches and Unicode cursor positioning, and adds checks for changes made by other apps while saving.
+]]></description>
+            <enclosure url="https://github.com/jdimaso/lightxt/releases/download/v3.0/LighTxt-3.0-macOS-universal.zip" length="40487986" type="application/octet-stream" sparkle:edSignature="6+c3p9rJQAhpM/ESc60H609K580aOVHxtybwas0NF77EhBP6E4btRdy+jQiMx+QC0eWSUh1T4R2C8unUTkXrCQ=="/>
+        </item>
+        <item>
             <title>2.0</title>
             <pubDate>Fri, 20 Nov 2026 12:02:28 -0500</pubDate>
             <link>https://github.com/jdimaso/lightxt</link>
@@ -242,6 +263,6 @@ This release also includes the large-file JSON, CSV, Markdown, navigation, and p
     </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: pm/d43+dw4VXNpTCTcyyDcUJhZWvsfZ9NKIhrRKhsuoKRwsQ9OV9Le8bqFRScR6JIst1gHYLNVeOK8wyNURtAQ==
-length: 20166
+edSignature: QzAO3ocJmmhfALPlN/822kXUi/C6bY5GCrre15qiX0kJYl/IV0RhGnrG4hN6PYmoAf4tE+Q1n0J215MGNFRvDg==
+length: 22375
 -->
