@@ -67,6 +67,7 @@ struct PrettifyLifecycleRuntimeQA {
         }
         let output = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        try assertThemeContrast()
         try assertHeaderAtMinimumWidth()
         try assertSyntaxAndRememberedReadingSize()
         try assertNonDestructiveDetachRestore(
@@ -75,9 +76,44 @@ struct PrettifyLifecycleRuntimeQA {
         )
         print(
             "Prettify runtime QA passed: Edit-only keyboard checkbox fits 1000pt; "
-                + "read-only light/dark preview; Cmd +/-/0; exact revision/dirty/undo, "
+                + "16 themes, syntax contrast and persistent overrides; read-only light/dark preview; Cmd +/-/0; exact revision/dirty/undo, "
                 + "caret, and visible byte range survive toggle on/off."
         )
+    }
+
+    private static func assertThemeContrast() throws {
+        func luminance(_ color: NSColor) throws -> CGFloat {
+            let rgb = try XCTUnwrap(color.usingColorSpace(.sRGB), "Expected an RGB theme color")
+            func linear(_ value: CGFloat) -> CGFloat {
+                value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
+            }
+            return 0.2126 * linear(rgb.redComponent)
+                + 0.7152 * linear(rgb.greenComponent) + 0.0722 * linear(rgb.blueComponent)
+        }
+        let presets = ThemePreset.light + ThemePreset.dark
+        guard presets.count == 16, Set(presets.map(\.id)).count == 16 else {
+            throw QAError.failed("Expected 16 distinct preset IDs")
+        }
+        for preset in presets {
+            let selected = try XCTUnwrap(preset.structureCanvas.blended(
+                withFraction: preset.isDark ? 0.32 : 0.42, of: preset.selection.withAlphaComponent(1)
+            ), "Could not composite a selected JSON row")
+            let key = try luminance(preset.structureKey)
+            let row = try luminance(selected)
+            guard (max(key, row) + 0.05) / (min(key, row) + 0.05) >= 4.5 else {
+                throw QAError.failed("Selected JSON keys lost contrast in \(preset.id)")
+            }
+            let inks = ThemeToken.allCases.map { preset[$0] } + [preset.primaryText, preset.secondaryText]
+            for surface in [preset.editorBackground, preset.currentLine] {
+                let paper = try luminance(surface)
+                for color in inks {
+                    let ink = try luminance(color)
+                    guard (max(ink, paper) + 0.05) / (min(ink, paper) + 0.05) >= 4.5 else {
+                        throw QAError.failed("Insufficient contrast in \(preset.id) for \(color)")
+                    }
+                }
+            }
+        }
     }
 
     private static func assertSyntaxAndRememberedReadingSize() throws {
@@ -106,6 +142,39 @@ struct PrettifyLifecycleRuntimeQA {
         try assertToken("\"after\"", kind: .key)
         try assertToken("42", kind: .number)
         try assertToken("true", kind: .boolean)
+        let suite = "LighTxt.ThemeQA.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite), "Could not create isolated theme defaults")
+        let priorAppearance = NSApp.appearance
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            NSApp.appearance = priorAppearance
+        }
+        let controller = LighTxtAppearanceController(defaults: defaults, application: .shared)
+        controller.applySelectedMode()
+        let original = textView.backgroundColor
+        let preset = ThemePreset.light[1]
+        controller.selectTheme(preset)
+        guard !original.isEqual(textView.backgroundColor), preview.qaText == formatted.text else {
+            throw QAError.failed("Same-appearance theme change failed to repaint in place")
+        }
+        try assertToken("\"after\"", kind: .key)
+        controller.setSyntaxColors(["number": 0x803368], for: preset)
+        try assertToken("42", kind: .number)
+        controller.selectMode(.system)
+        controller.selectTheme(ThemePreset.dark[2])
+        let restored = LighTxtAppearanceController(defaults: defaults, application: .shared)
+        guard restored.selectedMode == .system,
+              restored.themes.lightID == preset.id, restored.themes.darkID == ThemePreset.dark[2].id,
+              restored.themes.overrides[preset.id]?["number"] == 0x803368,
+              !restored.themes.palette(dark: false)[.number].isEqual(preset[.number]) else {
+            throw QAError.failed("System theme pair or per-preset override failed to persist")
+        }
+        restored.selectMode(.light)
+        restored.resetThemes()
+        guard original.isEqual(textView.backgroundColor) else {
+            throw QAError.failed("Resetting the theme did not restore the original preview")
+        }
+        try assertToken("42", kind: .number)
         preview.changeFontSize(by: 3)
         let recreated = PrettifiedViewportView(frame: .zero)
         guard recreated.qaFontSize == 18 else { throw QAError.failed("Prettify reading size was not remembered") }

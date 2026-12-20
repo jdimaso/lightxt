@@ -21,6 +21,7 @@ final class DocumentSearchController {
     private let engineProvider: @MainActor () -> FileBackedPieceTable
     private var cancellation: CancellationToken?
     private var generation: UInt64 = 0
+    private static let highlightQueue = DispatchQueue(label: "LighTxt.search.highlights", qos: .userInitiated)
 
     init(engineProvider: @escaping @MainActor () -> FileBackedPieceTable) {
         self.engineProvider = engineProvider
@@ -38,6 +39,7 @@ final class DocumentSearchController {
         from byteOffset: Int64,
         backwards: Bool,
         skippingEmptyMatchAtOrigin: Bool = false,
+        wrapAround: Bool = true,
         options: SearchOptions = .init(),
         completion: @escaping MatchHandler
     ) {
@@ -62,7 +64,9 @@ final class DocumentSearchController {
                 let snapshot = try engine.snapshot()
                 var start = min(max(0, byteOffset), snapshot.byteCount)
                 let match: SearchMatch?
-                if backwards {
+                if !wrapAround && !backwards && skippingEmptyMatchAtOrigin && start == snapshot.byteCount {
+                    match = nil
+                } else if backwards {
                     let previous = try Self.previousMatch(
                         snapshot: snapshot,
                         pattern: pattern,
@@ -71,7 +75,7 @@ final class DocumentSearchController {
                         options: options,
                         cancellation: token
                     )
-                    if previous == nil, start < snapshot.byteCount || skippingEmptyMatchAtOrigin {
+                    if wrapAround, previous == nil, start < snapshot.byteCount || skippingEmptyMatchAtOrigin {
                         match = try Self.previousMatch(
                             snapshot: snapshot,
                             pattern: pattern,
@@ -96,7 +100,7 @@ final class DocumentSearchController {
                         options: options,
                         cancellation: token
                     )
-                    if next == nil, start > 0 {
+                    if wrapAround, next == nil, start > 0 {
                         // A match that starts before the caret may end after it.
                         // Exact regexes can have arbitrary width and context.
                         let end: Int64
@@ -137,6 +141,73 @@ final class DocumentSearchController {
                 }
             }
         }
+    }
+
+    /// Use an independent controller for decorations so scrolling never
+    /// cancels a user's Next, Previous or Find All operation. Coalesce rapid
+    /// scrolling before taking a snapshot and keep byte offsets on the worker.
+    func findVisible(
+        pattern: SearchPattern,
+        in visible: Range<Int64>,
+        options: SearchOptions,
+        completion: @escaping @MainActor ([Range<Int64>]) -> Void
+    ) {
+        cancel()
+        let engine = engineProvider()
+        let token = CancellationToken()
+        cancellation = token
+        Self.highlightQueue.asyncAfter(deadline: .now() + 0.075) { [weak self] in
+            guard !token.isCancelled else { return }
+            let ranges = (try? Self.visibleMatches(
+                snapshot: engine.snapshot(), pattern: pattern, in: visible,
+                options: options, cancellation: token
+            )) ?? []
+            DispatchQueue.main.async {
+                guard let self, self.cancellation === token else { return }
+                self.cancellation = nil
+                completion(ranges)
+            }
+        }
+    }
+
+    private nonisolated static func visibleMatches(
+        snapshot: DocumentSnapshot,
+        pattern: SearchPattern,
+        in visible: Range<Int64>,
+        options: SearchOptions,
+        cancellation: CancellationToken
+    ) throws -> [Range<Int64>] {
+        let range = visible.clamped(to: 0..<snapshot.byteCount)
+        guard !range.isEmpty else { return [] }
+        // Include look-behind and look-ahead so matches straddling a viewport
+        // edge are still decorated. Never launch a Find All for highlighting.
+        let overlap: Int64
+        switch pattern {
+        case let .literal(bytes):
+            overlap = Int64(max(0, bytes.count - 1))
+        case .regularExpression:
+            overlap = Int64(options.regexContextByteCount)
+        }
+        var lower = range.lowerBound - min(range.lowerBound, overlap)
+        var upper = range.upperBound + min(snapshot.byteCount - range.upperBound, overlap)
+        if case .regularExpression = pattern {
+            lower = try snapshot.utf8BoundaryAtOrBefore(lower, limitedBy: 0)
+            upper = try snapshot.utf8BoundaryAtOrAfter(upper, limitedBy: snapshot.byteCount)
+        }
+        var ranges = [Range<Int64>]()
+        _ = try snapshot.search(pattern, in: lower..<upper, options: options, cancellation: cancellation) { match in
+            let bytes = match.byteRange
+            guard bytes.lowerBound < range.upperBound else { return false }
+            guard !bytes.isEmpty, bytes.upperBound > range.lowerBound else { return true }
+            if let last = ranges.last, last.upperBound == bytes.lowerBound {
+                ranges[ranges.count - 1] = last.lowerBound..<bytes.upperBound
+            } else {
+                ranges.append(bytes)
+            }
+            // Bound TextKit's temporary attributes even on dense, wide rows.
+            return ranges.count < 4_096
+        }
+        return ranges
     }
 
     func findAll(

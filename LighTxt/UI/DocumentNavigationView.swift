@@ -35,6 +35,9 @@ final class DocumentNavigationView: NSView {
         super.init(frame: .zero)
         wantsLayer = true
         results.presentation = outline.presentation
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(applyAppearance), name: .lighTxtThemeDidChange, object: nil
+        )
         applyAppearance()
         tabs.target = self
         tabs.action = #selector(selectTab(_:))
@@ -72,7 +75,7 @@ final class DocumentNavigationView: NSView {
         applyAppearance()
     }
 
-    private func applyAppearance() {
+    @objc private func applyAppearance() {
         let background = presentation == .fullWorkspace ? LighTxtTheme.structureCanvas : LighTxtTheme.chromeBackground
         layer?.backgroundColor = LighTxtTheme.resolved(background, for: effectiveAppearance).cgColor
     }

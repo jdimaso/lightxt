@@ -20,11 +20,31 @@ final class LighTxtDocumentController: NSDocumentController, NSMenuDelegate {
     override init() {
         super.init()
         Self.active = self
+        observeFilePreferences()
     }
 
     required init?(coder: NSCoder) {
         super.init(coder: coder)
         Self.active = self
+        observeFilePreferences()
+    }
+
+    private func observeFilePreferences() {
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(filePreferencesChanged),
+            name: .lighTxtFilesDidChange, object: nil
+        )
+    }
+
+    @objc private func filePreferencesChanged() {
+        if !LighTxtSettings.shared.files.rememberPositions { RememberedFilePosition.clear() }
+    }
+
+    func rememberOpenFilePositions() {
+        guard LighTxtSettings.shared.files.rememberPositions else { return }
+        for document in documents {
+            (document.windowControllers.first as? LighTxtWindowController)?.rememberFilePosition()
+        }
     }
 
     override var defaultType: String? { "public.plain-text" }
@@ -310,6 +330,7 @@ final class LighTxtDocumentController: NSDocumentController, NSMenuDelegate {
 
     override func clearRecentDocuments(_ sender: Any?) {
         super.clearRecentDocuments(sender)
+        RememberedFilePosition.clear()
         sessionRecentDocumentURLs.removeAll()
         homeWindowController?.updateRecentFiles([])
     }
@@ -848,10 +869,25 @@ final class LighTxtDocumentController: NSDocumentController, NSMenuDelegate {
         controller.requestReloadFromDisk()
     }
 
+    @objc func toggleReadOnly(_ sender: Any?) {
+        guard let document = currentDocument as? LighTxtDocument,
+              !document.isSaving, document.session.canChangeReadOnly,
+              activeEditorController?.commitPendingPresentationEdit() ?? true else {
+            NSSound.beep()
+            return
+        }
+        // Committing a live CSV cell may just have dirtied the document.
+        guard !document.isDocumentEdited, document.session.canChangeReadOnly else {
+            activeEditorController?.showStatus("Save your changes before enabling Read-Only.")
+            return
+        }
+        document.session.setUserReadOnly(!document.session.isUserReadOnly)
+    }
+
     @objc func toggleFollowEndOfFile(_ sender: Any?) {
         guard let document = currentDocument as? LighTxtDocument,
               document.fileURL != nil,
-              !document.session.isReadOnly,
+              document.session.canAccessSource,
               let controller = activeWindowController else {
             NSSound.beep()
             return
@@ -892,7 +928,7 @@ final class LighTxtDocumentController: NSDocumentController, NSMenuDelegate {
 
     @objc func duplicateCurrentLighTxtDocument(_ sender: Any?) {
         guard let document = currentDocument as? LighTxtDocument,
-              !document.session.isReadOnly,
+              document.session.canAccessSource,
               !document.isSaving,
               !document.session.isBulkEditing else {
             NSSound.beep()
@@ -1000,9 +1036,16 @@ final class LighTxtDocumentController: NSDocumentController, NSMenuDelegate {
             return document?.fileURL != nil
                 && document?.isSaving == false
                 && document?.session.isBulkEditing == false
+        case #selector(toggleReadOnly(_:)):
+            menuItem.state = document?.session.isReadOnly == true ? .on : .off
+            menuItem.toolTip = document?.isDocumentEdited == true
+                ? "Save your changes before enabling Read-Only."
+                : "Prevent accidental changes to this file."
+            return document?.isSaving == false && document?.isDocumentEdited == false
+                && document?.session.canAccessSource == true && document?.session.canChangeReadOnly == true
         case #selector(toggleFollowEndOfFile(_:)):
             menuItem.state = activeWindowController?.isFollowingEndOfFile == true ? .on : .off
-            return document?.fileURL != nil && document?.session.isReadOnly == false
+            return document?.fileURL != nil && document?.session.canAccessSource == true
         case #selector(toggleAutomaticReloadCleanFiles(_:)):
             menuItem.state = activeWindowController?.automaticallyReloadsCleanFiles == true ? .on : .off
             return activeWindowController != nil
@@ -1012,7 +1055,7 @@ final class LighTxtDocumentController: NSDocumentController, NSMenuDelegate {
                 && document?.session.isBulkEditing == false
         case #selector(duplicateCurrentLighTxtDocument(_:)):
             return document != nil
-                && document?.session.isReadOnly == false
+                && document?.session.canAccessSource == true
                 && document?.isSaving == false
                 && document?.session.isBulkEditing == false
         case #selector(undoCurrentLighTxtDocument(_:)):
@@ -1022,14 +1065,14 @@ final class LighTxtDocumentController: NSDocumentController, NSMenuDelegate {
         case #selector(findNextInCurrentLighTxtDocument(_:)),
              #selector(findPreviousInCurrentLighTxtDocument(_:)):
             return editor != nil
-                && document?.session.isReadOnly == false
+                && document?.session.canAccessSource == true
                 && document?.session.searchQuery.isEmpty == false
         case #selector(showFindForCurrentLighTxtDocument(_:)),
              #selector(useSelectionForFindInCurrentLighTxtDocument(_:)),
              #selector(increaseFontSizeInCurrentLighTxtDocument(_:)),
              #selector(decreaseFontSizeInCurrentLighTxtDocument(_:)),
              #selector(resetFontSizeInCurrentLighTxtDocument(_:)):
-            return editor != nil && document?.session.isReadOnly == false
+            return editor != nil && document?.session.canAccessSource == true
         case #selector(showGoToLineForCurrentLighTxtDocument(_:)):
             menuItem.title = editor?.positionNavigationTitle ?? "Go to Line…"
             return editor?.canNavigatePosition == true
@@ -1323,6 +1366,7 @@ final class LighTxtDocument: NSDocument {
             throw error
         }
         MainActor.assumeIsolated {
+            preserveReadOnlyOnReload(replacement)
             session.prepareForClose()
             session = replacement
             hasLoadedContents = true
@@ -1361,8 +1405,17 @@ final class LighTxtDocument: NSDocument {
         }
     }
 
+    /// Auto-reload and manual reload replace the session, but the current
+    /// file's explicit lock should survive both. A different file uses its own default.
+    private func preserveReadOnlyOnReload(_ replacement: LighTxtDocumentSession) {
+        guard let url = replacement.sourceURL,
+              session.sourceURL?.standardizedFileURL == url.standardizedFileURL else { return }
+        replacement.setUserReadOnly(session.isUserReadOnly)
+    }
+
     private func installReplacement(_ replacement: LighTxtDocumentSession, for target: URL, scope: DocumentSecurityScope) {
         let previous = session
+        preserveReadOnlyOnReload(replacement)
         session = replacement
         hasLoadedContents = true
         if replacement.needsSaveAsDestination {

@@ -156,6 +156,7 @@ struct ParquetTableRuntimeQA {
                     + "\(view.qaMaterializedHeaderFilterControlColumns.sorted())"
             )
         }
+        try checkTablePreferences(window: window, view: view)
         guard view.qaBodyMenuTitles(row: 0, visualColumn: 1).filter({ !$0.isEmpty }) == ["Inspect Value…", "Copy Cell", "Copy Row"] else {
             throw QAError.failed("Parquet body exposed a mutation action")
         }
@@ -926,6 +927,46 @@ struct ParquetTableRuntimeQA {
             runLoop(0.02)
         }
         throw QAError.failed("\(failure); status=timeout")
+    }
+
+    private static func checkTablePreferences(window: NSWindow, view: ParquetTableView) throws {
+        let settings = LighTxtSettings.shared
+        let original = settings.tables
+        defer { settings.tables = original }
+        guard let table = descendant(of: view, as: CSVRangeTableView.self) else {
+            throw QAError.failed("Missing preferences test grid")
+        }
+        var options = TablePreferences()
+        options.density = .roomy
+        options.alternatingRows = false
+        options.columnWidth = 350
+        options.freezeFirstColumn = true
+        options.distinguishEmptyValues = true
+        settings.tables = options
+        try settle(window, view)
+        func field(_ row: Int) -> NSTextField? {
+            table.view(atColumn: 3, row: row, makeIfNecessary: true) as? NSTextField
+        }
+        guard view.qaRowHeight(0) == 36, !table.usesAlternatingRowBackgroundColors,
+              table.tableColumns[1].width == 350, field(0)?.stringValue == "∅ NULL",
+              field(1)?.placeholderString == "Empty", field(2)?.stringValue == "NULL",
+              view.qaValue(row: 0, column: 2) == nil, view.qaValue(row: 1, column: 2) == "" else {
+            throw QAError.failed("Parquet preferences did not preserve NULL, empty and literal values")
+        }
+        view.qaScrollDataColumnToVisible(5)
+        try settle(window, view)
+        guard let frozen = table.frozenColumn, frozen.index == 1,
+              let pinned = table.view(atColumn: 1, row: 0, makeIfNecessary: false),
+              abs(pinned.frame.minX - table.visibleRect.minX) < 1,
+              view.qaAccessibleFilterButtonColumns.contains(0) else {
+            throw QAError.failed("Parquet frozen column did not follow the viewport")
+        }
+        settings.tables.autoSizeColumns = true
+        try settle(window, view)
+        guard table.tableColumns[1].width < 350, view.qaCachedPageCount <= 4,
+              view.qaPendingPageCount <= 2 else {
+            throw QAError.failed("Parquet autosizing exceeded its page bounds")
+        }
     }
 
     private static func settle(_ window: NSWindow, _ view: NSView) throws {

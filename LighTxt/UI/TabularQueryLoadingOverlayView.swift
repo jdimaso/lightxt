@@ -11,6 +11,9 @@ final class TabularQueryLoadingOverlayView: NSView {
 
     init(title: String, accessibilityLabel: String, preferredWidth: CGFloat) {
         super.init(frame: .zero)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(applyResolvedAppearance), name: .lighTxtThemeDidChange, object: nil
+        )
         wantsLayer = true
         setAccessibilityElement(true)
         setAccessibilityRole(.progressIndicator)
@@ -89,7 +92,7 @@ final class TabularQueryLoadingOverlayView: NSView {
         indicator.stopAnimating()
     }
 
-    private func applyResolvedAppearance() {
+    @objc private func applyResolvedAppearance() {
         let appearance = effectiveAppearance
         let background = LighTxtTheme.resolved(LighTxtTheme.editorBackground, for: appearance)
         let primary = LighTxtTheme.resolved(LighTxtTheme.primaryText, for: appearance)

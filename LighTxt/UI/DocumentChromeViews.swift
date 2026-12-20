@@ -69,6 +69,9 @@ final class DocumentHeaderView: NSView {
         wantsLayer = true
         layer?.borderWidth = 0.5
         configure()
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(applyResolvedAppearance), name: .lighTxtThemeDidChange, object: nil
+        )
         applyResolvedAppearance()
     }
 
@@ -400,7 +403,7 @@ final class DocumentHeaderView: NSView {
             + (isPrettifyAvailable ? CGFloat(84) : 0)
     }
 
-    private func applyResolvedAppearance() {
+    @objc private func applyResolvedAppearance() {
         let appearance = effectiveAppearance
         let accent = LighTxtTheme.resolved(LighTxtTheme.accent, for: appearance)
         layer?.backgroundColor = LighTxtTheme.resolved(
@@ -586,6 +589,9 @@ final class HeaderIconButton: NSView {
         translatesAutoresizingMaskIntoConstraints = false
         wantsLayer = true
         layer?.cornerRadius = 7
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(applyResolvedAppearance), name: .lighTxtThemeDidChange, object: nil
+        )
         layer?.cornerCurve = .continuous
 
         imageView.translatesAutoresizingMaskIntoConstraints = false
@@ -713,7 +719,7 @@ final class HeaderIconButton: NSView {
         onActivate?()
     }
 
-    private func applyResolvedAppearance() {
+    @objc private func applyResolvedAppearance() {
         let appearance = effectiveAppearance
         let accent = LighTxtTheme.resolved(LighTxtTheme.accent, for: appearance)
         let secondary = LighTxtTheme.resolved(LighTxtTheme.secondaryText, for: appearance)
@@ -764,6 +770,9 @@ final class DocumentStatusBar: NSView {
         wantsLayer = true
         layer?.borderWidth = 0.5
         configure()
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(applyResolvedAppearance), name: .lighTxtThemeDidChange, object: nil
+        )
         applyResolvedAppearance()
     }
 
@@ -994,7 +1003,7 @@ final class DocumentStatusBar: NSView {
             .joined(separator: " ")
     }
 
-    private func applyResolvedAppearance() {
+    @objc private func applyResolvedAppearance() {
         let appearance = effectiveAppearance
         layer?.backgroundColor = LighTxtTheme.resolved(LighTxtTheme.chromeBackground, for: appearance).cgColor
         layer?.borderColor = LighTxtTheme.resolved(LighTxtTheme.separator, for: appearance).cgColor

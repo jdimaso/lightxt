@@ -203,6 +203,7 @@ preflight() {
         MarkdownRendererRuntimeQA.swift
         ParquetTableRuntimeQA.swift
         PrettifyLifecycleRuntimeQA.swift
+        SettingsRuntimeQA.swift
         StructuredViewRuntimeQA.swift
     )
     actual=("${(@f)$(/usr/bin/grep -l '^#if LIGHTXT_STANDALONE_' Tests/Runtime/*.swift | /usr/bin/xargs -n 1 /usr/bin/basename | /usr/bin/sort)}")
@@ -393,7 +394,18 @@ SWIFTC_COMMON=(
 swift_qa() {
     local output="$1"
     shift
-    "$XCRUN" swiftc "${SWIFTC_COMMON[@]}" "$@" -o "$output"
+    local -a settings_sources
+    if [[ "${output:t}" != LighTxtRuntimeDriver ]]; then
+        settings_sources=(
+            LighTxt/Application/LighTxtSettings.swift
+            LighTxt/UI/EditorPreferences.swift
+            LighTxt/UI/FilePreferences.swift
+            LighTxt/UI/SearchPreferences.swift
+            LighTxt/UI/TablePreferences.swift
+            LighTxt/UI/ThemeCatalog.swift
+        )
+    fi
+    "$XCRUN" swiftc "${SWIFTC_COMMON[@]}" "${settings_sources[@]}" "$@" -o "$output"
 }
 
 build_json_accelerator_objects() {
@@ -412,6 +424,29 @@ build_json_accelerator_objects() {
         -I LighTxt/Vendor/JSONAccelerator/simdjson \
         -c LighTxt/Vendor/JSONAccelerator/simdjson/simdjson.cpp \
         -o "$NATIVE_DIRECTORY/simdjson.o"
+}
+
+qa_settings() {
+    local executable="$BIN_DIRECTORY/SettingsRuntimeQA"
+    local output="$ARTIFACT_DIRECTORY/settings"
+    # Standalone swiftc needs the selected macOS SDK's SwiftUI macros for @State.
+    local platform
+    platform="$("$XCRUN" --sdk macosx --show-sdk-platform-path)"
+    /bin/mkdir -p "$output"
+    swift_qa "$executable" \
+        -plugin-path "$platform/Developer/usr/lib/swift/host/plugins" \
+        -DLIGHTXT_STANDALONE_SETTINGS_QA \
+        LighTxt/Application/LighTxtAppearanceController.swift \
+        LighTxt/Application/LighTxtFontController.swift \
+        LighTxt/Syntax/SyntaxTypes.swift \
+        LighTxt/Syntax/SyntaxByteUtilities.swift \
+        LighTxt/Syntax/ViewportSyntaxHighlighter.swift \
+        LighTxt/UI/LighTxtTheme.swift \
+        LighTxt/UI/SyntaxPalette.swift \
+        LighTxt/UI/ThemeGallery.swift \
+        LighTxt/UI/SettingsWindowController.swift \
+        Tests/Runtime/SettingsRuntimeQA.swift
+    "$executable" "$output"
 }
 
 qa_document_chrome() {
@@ -658,6 +693,7 @@ qa_prettify_lifecycle() {
     /bin/mkdir -p "$output"
     swift_qa "$executable" \
         -DLIGHTXT_STANDALONE_PRETTIFY_QA \
+        LighTxt/Application/LighTxtAppearanceController.swift \
         -DLIGHTXT_RUNTIME_QA \
         LighTxt/Application/LighTxtFontController.swift \
         LighTxt/UI/LighTxtTheme.swift \
@@ -678,6 +714,7 @@ qa_prettify_lifecycle() {
 }
 
 run_selected_runtime_qa() {
+    run_step "Runtime QA: settings and theme gallery" qa_settings
     # Keep fast mode useful as a true inner-loop check while still crossing the
     # SwiftPM/AppKit boundary. Full mode is the release and handoff gate.
     if [[ "$MODE" == fast ]]; then

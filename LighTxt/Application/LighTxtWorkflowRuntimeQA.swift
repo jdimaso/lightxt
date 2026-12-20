@@ -92,6 +92,7 @@ final class LighTxtWorkflowRuntimeQA {
         UserDefaults.standard.removePersistentDomain(forName: defaultsDomain)
 
         try verifyOpenPanelAndMenuConfiguration()
+        try await verifyReadOnlyOpening()
         try await verifyConcurrentConversionOpen()
         try await verifyRecoveryChooser()
 
@@ -659,7 +660,186 @@ final class LighTxtWorkflowRuntimeQA {
         )
 
         replayedDocuments.forEach { $0.close() }
+        try await verifyFileSettings()
         UserDefaults.standard.removePersistentDomain(forName: defaultsDomain)
+    }
+
+    private func verifyFileSettings() async throws {
+        let settings = LighTxtSettings.shared
+        let previous = settings.files
+        defer {
+            settings.files = previous
+            RememberedFilePosition.clear()
+        }
+        settings.files.openIn = .windows
+        settings.files.rememberPositions = true
+        settings.files.json = .source
+        let json = invocation.workspaceURL.appendingPathComponent("file-settings.json")
+        try Data(#"{"hello":"world","number":12}"#.utf8).write(to: json)
+        func open(_ url: URL) throws -> (LighTxtDocument, LighTxtWindowController, LighTxtEditorViewController) {
+            let document = try LighTxtDocument(opening: url, ofType: documentController.typeForContents(of: url), openOptions: .init())
+            documentController.addDocument(document)
+            document.makeWindowControllers()
+            document.showWindows()
+            guard let window = document.windowControllers.first as? LighTxtWindowController,
+                  let editor = window.window?.contentViewController as? LighTxtEditorViewController else {
+                throw QAError.failed("missing window for file settings")
+            }
+            return (document, window, editor)
+        }
+        let (source, separate, sourceView) = try open(json)
+        try expect(separate.window?.tabbingMode == .disallowed, "separate windows preference was ignored")
+        settings.files.json = .prettified
+        try expect(!sourceView.qaIsTreePresentation && !sourceView.qaIsPrettifyPreviewActive,
+                   "an opening preference replaced a live document")
+        source.close()
+        settings.files.openIn = .tabs
+        let (pretty, tab, preview) = try open(json)
+        try expect(tab.window?.tabbingMode == .preferred, "tabs preference was ignored")
+        try await waitUntil("prettified JSON by default") {
+            preview.qaIsPrettifyPreviewActive && preview.qaPrettifyPreviewText.contains("world")
+        }
+        pretty.close()
+
+        let log = invocation.workspaceURL.appendingPathComponent("positions.log")
+        let lines = String(repeating: "2026-12-20 09.31 INFO background worker completed its scheduled job\n", count: 12_000)
+        try Data(lines.utf8).write(to: log)
+        settings.files.logs = .follow
+        let (tail, window, editor) = try open(log)
+        try expect(window.isFollowingEndOfFile, "log did not open in follow mode")
+        try await waitUntil("log at EOF") {
+            editor.editorView.visibleGlobalByteRange.upperBound >= tail.session.byteCount - 100
+        }
+        let prior = tail.session
+        window.requestReloadFromDisk()
+        try await waitUntil("follow through reload") {
+            guard tail.session !== prior, window.isFollowingEndOfFile,
+                  let fresh = window.window?.contentViewController as? LighTxtEditorViewController else { return false }
+            return fresh.editorView.visibleGlobalByteRange.upperBound >= tail.session.byteCount - 100
+        }
+        guard let active = window.window?.contentViewController as? LighTxtEditorViewController else {
+            throw QAError.failed("missing editor after log reload")
+        }
+        let middle = tail.session.byteCount / 2
+        active.editorView.scrollTo(byteRange: middle..<middle, select: false)
+        try await waitUntil("log scroll away from EOF") { active.editorView.visibleGlobalByteRange.contains(middle) }
+        let saved = active.editorView.visibleGlobalByteRange.lowerBound
+        tail.close()
+        try expect(RememberedFilePosition.load(for: log) != nil, "closing the window lost its position")
+        settings.files.logs = .beginning
+        let (resumed, _, resumedEditor) = try open(log)
+        try await waitUntil("restored source position") {
+            abs(resumedEditor.editorView.visibleGlobalByteRange.lowerBound - saved) < 150
+        }
+        resumed.close()
+
+        let markdown = invocation.workspaceURL.appendingPathComponent("positions.md")
+        let paragraph = "# Measure a section\n\nA very short paragraph of Markdown.\n\n"
+        try Data(String(repeating: paragraph, count: 2_000).utf8).write(to: markdown)
+        let section = Int64(1_000 * paragraph.utf8.count)
+        RememberedFilePosition.markdown(byte: section).save(for: markdown)
+        let (notes, _, reader) = try open(markdown)
+        try await waitUntil("Markdown position") {
+            guard case let .markdown(byte) = reader.readingPosition else { return false }
+            return abs(byte - section) <= 2 * paragraph.utf8.count
+        }
+        notes.close()
+
+        settings.files.json = .tree
+        let array = "[" + (0..<500).map(String.init).joined(separator: ",") + "]"
+        try Data(array.utf8).write(to: json)
+        let offset = Int64(array.prefix(upTo: array.range(of: "310,")!.lowerBound).utf8.count)
+        RememberedFilePosition.tree(byte: offset, record: nil).save(for: json)
+        let (tree, _, outline) = try open(json)
+        try await waitUntil("JSON position beyond the first page") {
+            guard outline.qaJSONOutlineReady, case let .tree(byte, _) = outline.readingPosition else { return false }
+            return abs(byte - offset) <= 4
+        }
+        tree.close()
+
+        let jsonLines = invocation.workspaceURL.appendingPathComponent("positions.jsonl")
+        let record = "{\"sample\": 2}\n"
+        try Data(String(repeating: record, count: 4_000).utf8).write(to: jsonLines)
+        RememberedFilePosition.tree(byte: Int64(3_000 * record.utf8.count), record: 3_001).save(for: jsonLines)
+        let (records, _, recordView) = try open(jsonLines)
+        try await waitUntil("JSON Lines record position") {
+            guard case let .tree(_, number) = recordView.readingPosition else { return false }
+            return number == 3_001
+        }
+        records.close()
+
+        let csv = invocation.workspaceURL.appendingPathComponent("positions.csv")
+        try Data(("item,count\n" + String(repeating: "sample,12\n", count: 1_000)).utf8).write(to: csv)
+        RememberedFilePosition.table(row: 700).save(for: csv)
+        let (grid, gridWindow, gridView) = try open(csv)
+        try await waitUntil("CSV table scroll position") {
+            guard gridWindow.qaIsExportControlReady, case let .table(row) = gridView.readingPosition else { return false }
+            return abs(row - 700) <= 1
+        }
+        grid.close()
+
+        settings.files.yaml = .prettified
+        let yaml = invocation.workspaceURL.appendingPathComponent("positions.yaml")
+        try Data(("items:\n" + String(repeating: "  - nested: hello\n", count: 4_000)).utf8).write(to: yaml)
+        let (sourceYAML, _, yamlPreview) = try open(yaml)
+        try await waitUntil("YAML after encoding validation") {
+            yamlPreview.qaIsPrettifyPreviewActive && yamlPreview.qaPrettifyPreviewText.contains("nested")
+        }
+        sourceYAML.close()
+
+        settings.files.rememberPositions = false
+        try expect(RememberedFilePosition.load(for: log) == nil, "disabling positions retained a reading location")
+    }
+
+    private func verifyReadOnlyOpening() async throws {
+        let settings = LighTxtSettings.shared
+        let previous = settings.files
+        defer { settings.files = previous }
+        settings.files.readOnly = true
+        let url = invocation.workspaceURL.appendingPathComponent("read-only.csv")
+        let copy = invocation.workspaceURL.appendingPathComponent("read-only-copy.csv")
+        let bytes = Data("id,name\n1,Empire\n2,Quarry\n".utf8)
+        try bytes.write(to: url)
+        let type = "public.comma-separated-values-text"
+        let document = try LighTxtDocument(opening: url, ofType: type, openOptions: .init())
+        documentController.addDocument(document)
+        defer { document.close() }
+        document.makeWindowControllers()
+        document.showWindows()
+        guard let controller = document.windowControllers.first as? LighTxtWindowController else {
+            throw QAError.failed("missing read-only document window")
+        }
+        try await waitUntil("read-only CSV export readiness") { controller.qaIsExportControlReady }
+        settings.files.readOnly = false
+        let initialSession = document.session
+        controller.requestReloadFromDisk()
+        try await waitUntil("read-only CSV reload") {
+            document.session !== initialSession && controller.qaIsExportControlReady
+        }
+        try expect(document.session.isUserReadOnly, "reload lost the open document's read-only lock")
+        controller.qaBeginCSVFind(query: "Empire")
+        try await waitUntil("Find in read-only CSV") { controller.qaCSVFindResultCount == 1 }
+        try expect(!controller.qaCSVFindSupportsReplace, "read-only Find exposed Replace")
+
+        for operation in [NSDocument.SaveOperationType.saveOperation, .saveAsOperation] {
+            var blocked = false
+            document.save(to: operation == .saveOperation ? url : copy, ofType: type, for: operation) { error in
+                if case .editingLocked? = error as? LighTxtSessionError { blocked = true }
+            }
+            try expect(blocked, "a read-only document did not reject Save or Save As")
+        }
+        var copyResult: Result<Void, Error>?
+        document.save(to: copy, ofType: type, for: .saveToOperation) { error in
+            if let error { copyResult = .failure(error) }
+            else { copyResult = .success(()) }
+        }
+        try await waitUntil("Save a Copy from read-only CSV") { copyResult != nil }
+        try copyResult?.get()
+        let copyBytes = try Data(contentsOf: copy)
+        try expect(copyBytes == bytes && document.session.isReadOnly, "Save a Copy changed the file or lock")
+        document.session.setUserReadOnly(false)
+        try expect(controller.qaCSVFindSupportsReplace, "unlock did not restore Replace in the existing Find bar")
+        controller.qaCloseCSVFind()
     }
 
     private func verifyOpenPanelAndMenuConfiguration() throws {
@@ -716,6 +896,12 @@ final class LighTxtWorkflowRuntimeQA {
             in: fileMenu,
             title: "Open As…",
             action: #selector(LighTxtDocumentController.openAsLighTxtDocument(_:)),
+            target: documentController
+        )
+        try expectMenuItem(
+            in: fileMenu,
+            title: "Read-Only",
+            action: #selector(LighTxtDocumentController.toggleReadOnly(_:)),
             target: documentController
         )
         try expectMenuItem(

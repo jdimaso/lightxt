@@ -22,6 +22,7 @@ final class LighTxtAppDelegate: NSObject, NSApplicationDelegate {
     private var documentController: LighTxtDocumentController!
     private var appearanceController: LighTxtAppearanceController!
     private var fontController: LighTxtFontController!
+    private var settingsController: SettingsWindowController?
     private var updaterController: SPUStandardUpdaterController!
 
     func applicationWillFinishLaunching(_ notification: Notification) {
@@ -56,6 +57,16 @@ final class LighTxtAppDelegate: NSObject, NSApplicationDelegate {
             fontController: fontController,
             updaterController: updaterController
         )
+    }
+
+    @objc func showSettings(_ sender: Any?) {
+        if settingsController == nil {
+            settingsController = SettingsWindowController(
+                appearanceController: appearanceController,
+                fontController: fontController
+            )
+        }
+        settingsController?.showWindow(sender)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -96,7 +107,7 @@ final class LighTxtAppDelegate: NSObject, NSApplicationDelegate {
             // edits indefinitely.
             self.documentController.offerCrashRecovery { [weak self] recovered in
                 guard let self, !recovered else { return }
-                if self.documentController.documents.isEmpty {
+                if self.documentController.documents.isEmpty && LighTxtSettings.shared.files.launch != .restoreSession {
                     self.documentController.showHomeWindow()
                 } else {
                     self.documentController.reopenApplication()
@@ -124,10 +135,11 @@ final class LighTxtAppDelegate: NSObject, NSApplicationDelegate {
             return false
         }
 #endif
-        return true
+        return LighTxtSettings.shared.files.launch != .home
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        documentController.rememberOpenFilePositions()
         documentController.captureCurrentTask()
     }
 
@@ -177,6 +189,11 @@ final class LighTxtMenu: NSObject {
         root.submenu = menu
 
         menu.addItem(item("About LighTxt", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:))))
+        menu.addItem(.separator())
+
+        let settings = item("Settings…", action: #selector(LighTxtAppDelegate.showSettings(_:)), key: ",")
+        settings.target = NSApp.delegate
+        menu.addItem(settings)
         menu.addItem(.separator())
 
         let checkForUpdates = item(
@@ -243,6 +260,9 @@ final class LighTxtMenu: NSObject {
         reopenLastTask.target = documentController
         menu.addItem(reopenLastTask)
         menu.addItem(.separator())
+        let readOnly = item("Read-Only", action: #selector(LighTxtDocumentController.toggleReadOnly(_:)))
+        readOnly.target = documentController
+        menu.addItem(readOnly)
         let reload = item(
             "Reload from Disk",
             action: #selector(LighTxtDocumentController.reloadCurrentLighTxtDocument(_:)),
@@ -459,7 +479,7 @@ final class LighTxtMenu: NSObject {
         let menu = NSMenu(title: "Font")
         root.submenu = menu
 
-        for font in LighTxtEditorFontChoice.allCases {
+        for font in LighTxtEditorFontChoice.quickChoices {
             let choice = NSMenuItem(
                 title: font.title,
                 action: #selector(LighTxtFontController.selectEditorFont(_:)),

@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 
 enum LighTxtAppearanceMode: String, CaseIterable, Sendable {
     case light
@@ -34,12 +35,14 @@ enum LighTxtAppearanceMode: String, CaseIterable, Sendable {
 /// the NSApplication level lets every current and future document window use
 /// the same effective appearance, while System continues to follow macOS.
 @MainActor
-final class LighTxtAppearanceController: NSObject, NSMenuItemValidation {
+final class LighTxtAppearanceController: NSObject, NSMenuItemValidation, ObservableObject {
     static let preferenceKey = "LighTxt.appearanceMode"
+    private static let themeKey = "LighTxt.settings.themes"
 
     private let defaults: UserDefaults
     private let application: NSApplication
-    private(set) var selectedMode: LighTxtAppearanceMode
+    @Published private(set) var selectedMode: LighTxtAppearanceMode
+    @Published private(set) var themes: ThemeSelection
 
     override convenience init() {
         self.init(defaults: .standard, application: .shared)
@@ -48,6 +51,9 @@ final class LighTxtAppearanceController: NSObject, NSMenuItemValidation {
     init(defaults: UserDefaults, application: NSApplication) {
         self.defaults = defaults
         self.application = application
+        themes = defaults.data(forKey: Self.themeKey).flatMap {
+            try? JSONDecoder().decode(ThemeSelection.self, from: $0)
+        } ?? ThemeSelection()
         if let stored = defaults.string(forKey: Self.preferenceKey),
            let mode = LighTxtAppearanceMode(rawValue: stored) {
             selectedMode = mode
@@ -58,15 +64,62 @@ final class LighTxtAppearanceController: NSObject, NSMenuItemValidation {
     }
 
     func applySelectedMode() {
+        ThemeCatalog.install(themes)
         application.appearance = selectedMode.applicationAppearance
     }
 
     @objc func selectAppearance(_ sender: NSMenuItem) {
         guard let mode = mode(representedBy: sender) else { return }
+        selectMode(mode)
+        updateCheckmarks(in: sender.menu)
+    }
+
+    func selectMode(_ mode: LighTxtAppearanceMode) {
+        guard mode != selectedMode else { return }
         selectedMode = mode
         defaults.set(mode.rawValue, forKey: Self.preferenceKey)
         applySelectedMode()
-        updateCheckmarks(in: sender.menu)
+    }
+
+    func selectTheme(_ preset: ThemePreset) {
+        var selection = themes
+        if preset.isDark { selection.darkID = preset.id }
+        else { selection.lightID = preset.id }
+        let mode: LighTxtAppearanceMode = preset.isDark ? .dark : .light
+        update(selection, mode: selectedMode == .system ? .system : mode)
+    }
+
+    func setSyntaxColors(_ colors: [String: UInt32], for preset: ThemePreset) {
+        var selection = themes
+        selection.overrides[preset.id] = colors.isEmpty ? nil : colors
+        update(selection, mode: selectedMode)
+    }
+
+    func resetThemes() {
+        update(ThemeSelection(), mode: .light)
+    }
+
+    private func update(_ selection: ThemeSelection, mode: LighTxtAppearanceMode) {
+        guard themes != selection else {
+            selectMode(mode)
+            return
+        }
+        let dark = application.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        let previous = themes.preset(dark: dark).id
+        let changed = previous != selection.preset(dark: dark).id
+            || themes.overrides[previous] != selection.overrides[previous]
+        themes = selection
+        if let data = try? JSONEncoder().encode(selection) {
+            defaults.set(data, forKey: Self.themeKey)
+        }
+        if selectedMode != mode { selectMode(mode) }
+        else { ThemeCatalog.install(selection) }
+        // AppKit handles an actual appearance transition. Editing the
+        // inactive half of a System pair needs no document redraw.
+        let nowDark = application.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        if changed && dark == nowDark {
+            NotificationCenter.default.post(name: .lighTxtThemeDidChange, object: nil)
+        }
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {

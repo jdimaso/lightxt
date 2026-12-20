@@ -1,10 +1,35 @@
 import AppKit
+import Combine
 
-enum LighTxtEditorFontChoice: String, CaseIterable, Sendable {
+enum LighTxtEditorFontChoice: RawRepresentable, Hashable, Sendable {
     case systemMonospaced
     case menlo
     case systemSans
     case georgia
+    case family(String)
+
+    static let quickChoices: [Self] = [.systemMonospaced, .menlo, .systemSans, .georgia]
+
+    // Preserve existing stored choices and menu identifiers.
+    var rawValue: String {
+        switch self {
+        case .systemMonospaced: "systemMonospaced"
+        case .menlo: "menlo"
+        case .systemSans: "systemSans"
+        case .georgia: "georgia"
+        case .family(let name): "family." + name
+        }
+    }
+
+    init?(rawValue: String) {
+        if let choice = Self.quickChoices.first(where: { $0.rawValue == rawValue }) {
+            self = choice
+        } else if rawValue.hasPrefix("family."), rawValue.count > 7 {
+            self = .family(String(rawValue.dropFirst(7)))
+        } else {
+            return nil
+        }
+    }
 
     static let defaultChoice: Self = .systemMonospaced
 
@@ -14,6 +39,7 @@ enum LighTxtEditorFontChoice: String, CaseIterable, Sendable {
         case .menlo: "Menlo"
         case .systemSans: "System Sans"
         case .georgia: "Georgia"
+        case .family(let name): name
         }
     }
 
@@ -41,6 +67,11 @@ enum LighTxtEditorFontChoice: String, CaseIterable, Sendable {
                 ofSize: size,
                 weight: emphasized ? .semibold : .regular
             )
+        case .family(let family):
+            let descriptor = NSFontDescriptor(fontAttributes: [.family: family])
+            let base = NSFont(descriptor: descriptor, size: size)
+                ?? NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
+            return emphasized ? NSFontManager.shared.convert(base, toHaveTrait: .boldFontMask) : base
         case .georgia:
             let name = emphasized ? "Georgia-Bold" : "Georgia"
             return NSFont(name: name, size: size)
@@ -67,13 +98,13 @@ extension Notification.Name {
 /// editor viewports receive a notification and repaint in place; future
 /// windows read the same persisted choice without materializing more text.
 @MainActor
-final class LighTxtFontController: NSObject, NSMenuItemValidation {
+final class LighTxtFontController: NSObject, NSMenuItemValidation, ObservableObject {
     static let preferenceKey = "LighTxt.editorFont"
     static let notificationChoiceKey = "choice"
 
     private let defaults: UserDefaults
     private let notificationCenter: NotificationCenter
-    private(set) var selectedChoice: LighTxtEditorFontChoice
+    @Published private(set) var selectedChoice: LighTxtEditorFontChoice
 
     override convenience init() {
         self.init(defaults: .standard, notificationCenter: .default)
@@ -88,6 +119,12 @@ final class LighTxtFontController: NSObject, NSMenuItemValidation {
 
     @objc func selectEditorFont(_ sender: NSMenuItem) {
         guard let choice = choice(representedBy: sender) else { return }
+        select(choice)
+        updateCheckmarks(in: sender.menu)
+    }
+
+    func select(_ choice: LighTxtEditorFontChoice) {
+        guard choice != selectedChoice else { return }
         selectedChoice = choice
         defaults.set(choice.rawValue, forKey: Self.preferenceKey)
         notificationCenter.post(
@@ -95,7 +132,6 @@ final class LighTxtFontController: NSObject, NSMenuItemValidation {
             object: self,
             userInfo: [Self.notificationChoiceKey: choice.rawValue]
         )
-        updateCheckmarks(in: sender.menu)
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {

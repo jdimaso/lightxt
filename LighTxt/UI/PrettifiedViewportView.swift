@@ -21,6 +21,9 @@ final class PrettifiedViewportView: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         configure()
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(applyResolvedAppearance), name: .lighTxtThemeDidChange, object: nil
+        )
         applyResolvedAppearance()
     }
 
@@ -70,6 +73,19 @@ final class PrettifiedViewportView: NSView {
         textView.setAccessibilityValueDescription(
             result.didPrettify ? "Prettified bounded source preview" : "Exact bounded source fallback"
         )
+    }
+
+    var verticalScrollPosition: CGFloat {
+        get { scrollView.contentView.bounds.minY }
+        set {
+            guard newValue.isFinite, newValue > 0 else { return }
+            layoutSubtreeIfNeeded()
+            let clip = scrollView.contentView
+            var rect = clip.bounds
+            rect.origin.y = newValue
+            clip.scroll(to: clip.constrainBoundsRect(rect).origin)
+            scrollView.reflectScrolledClipView(clip)
+        }
     }
 
     func changeFontSize(by delta: CGFloat) { setFontSize(fontSize + delta) }
@@ -188,6 +204,7 @@ final class PrettifiedViewportView: NSView {
         let fontChoice = LighTxtEditorFontChoice.persisted()
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineSpacing = 3
+        var styles: [SyntaxSemanticKind: [NSAttributedString.Key: Any]] = [:]
         storage.beginEditing()
         storage.setAttributes([
             .font: fontChoice.font(ofSize: fontSize),
@@ -195,17 +212,21 @@ final class PrettifiedViewportView: NSView {
             .paragraphStyle: paragraph,
         ], range: NSRange(location: 0, length: storage.length))
         for decoration in decorations where NSMaxRange(decoration.range) <= storage.length {
+            if let attributes = styles[decoration.kind] {
+                storage.addAttributes(attributes, range: decoration.range)
+                continue
+            }
             var attributes = SyntaxPalette.attributes(for: decoration.kind, appearance: effectiveAppearance)
-            attributes[.font] = fontChoice.font(
-                ofSize: fontSize,
-                emphasized: decoration.kind == .key || decoration.kind == .keyword
-            )
+            if decoration.kind == .key || decoration.kind == .keyword {
+                attributes[.font] = fontChoice.font(ofSize: fontSize, emphasized: true)
+            }
+            styles[decoration.kind] = attributes
             storage.addAttributes(attributes, range: decoration.range)
         }
         storage.endEditing()
     }
 
-    private func applyResolvedAppearance() {
+    @objc private func applyResolvedAppearance() {
         let appearance = effectiveAppearance
         let background = LighTxtTheme.resolved(LighTxtTheme.editorBackground, for: appearance)
         layer?.backgroundColor = background.cgColor

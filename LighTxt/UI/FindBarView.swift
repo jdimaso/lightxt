@@ -59,6 +59,7 @@ final class FindBarView: NSVisualEffectView, NSSearchFieldDelegate, NSTextFieldD
     private let secondRow = NSStackView()
     private var pendingChange: DispatchWorkItem?
     private var statusIsError = false
+    private var preferences = LighTxtSettings.shared.search
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -71,6 +72,12 @@ final class FindBarView: NSVisualEffectView, NSSearchFieldDelegate, NSTextFieldD
         setAccessibilityRole(.group)
         setAccessibilityLabel("Find and replace")
         configureControls()
+        applyInitialOptions()
+        rebuildHistoryMenu()
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(preferencesChanged), name: .lighTxtSearchDidChange, object: nil)
+        center.addObserver(self, selector: #selector(rebuildHistoryMenu), name: SearchHistory.didChange, object: nil)
+        center.addObserver(self, selector: #selector(applyResolvedAppearance), name: .lighTxtThemeDidChange, object: nil)
         applyResolvedAppearance()
     }
 
@@ -103,6 +110,65 @@ final class FindBarView: NSVisualEffectView, NSSearchFieldDelegate, NSTextFieldD
     var matchesWholeWords: Bool { wholeWordButton.state == .on }
     var preferredHeight: CGFloat { presentation == .findOnly ? 56 : 104 }
 
+    func applyInitialOptions() {
+        guard query.isEmpty else { return }
+        let options = preferences.initialOptions()
+        applyOptions(
+            regularExpression: options.regularExpression,
+            caseSensitive: options.caseSensitive, wholeWords: options.wholeWords
+        )
+    }
+
+    @objc private func preferencesChanged() {
+        let previous = preferences
+        preferences = LighTxtSettings.shared.search
+        if previous.rememberHistory != preferences.rememberHistory {
+            rebuildHistoryMenu()
+        }
+        if previous.caseSensitive != preferences.caseSensitive || previous.rememberOptions != preferences.rememberOptions {
+            applyInitialOptions()
+        }
+    }
+
+    func recordQuery() {
+        SearchHistory.record(query, preferences: preferences)
+    }
+
+    @objc private func rebuildHistoryMenu() {
+        guard preferences.rememberHistory else {
+            searchField.searchMenuTemplate = nil
+            return
+        }
+        let menu = NSMenu()
+        let recent = SearchHistory.entries()
+        if recent.isEmpty {
+            menu.addItem(withTitle: "No Recent Searches", action: nil, keyEquivalent: "")
+        } else {
+            for query in recent {
+                let label = query.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ")
+                let item = menu.addItem(
+                    withTitle: label.count > 80 ? String(label.prefix(80)) + "…" : label,
+                    action: #selector(selectRecentQuery(_:)), keyEquivalent: ""
+                )
+                item.target = self
+                item.representedObject = query
+            }
+            menu.addItem(.separator())
+            menu.addItem(withTitle: "Clear Search History", action: #selector(clearHistory), keyEquivalent: "").target = self
+        }
+        searchField.searchMenuTemplate = menu
+    }
+
+    @objc private func selectRecentQuery(_ sender: NSMenuItem) {
+        guard let value = sender.representedObject as? String else { return }
+        query = value
+        focus(selectAll: true)
+    }
+
+    @objc private func clearHistory() {
+        SearchHistory.clear()
+    }
+
     func focus(selectAll: Bool = false) {
         window?.makeFirstResponder(searchField)
         if selectAll {
@@ -128,6 +194,10 @@ final class FindBarView: NSVisualEffectView, NSSearchFieldDelegate, NSTextFieldD
         pendingChange?.cancel()
         pendingChange = nil
         searchField.stringValue = query
+        applyOptions(regularExpression: regularExpression, caseSensitive: caseSensitive, wholeWords: wholeWords)
+    }
+
+    private func applyOptions(regularExpression: Bool, caseSensitive: Bool, wholeWords: Bool) {
         regexButton.state = regularExpression ? .on : .off
         caseButton.state = caseSensitive ? .on : .off
         wholeWordButton.state = wholeWords && !regularExpression ? .on : .off
@@ -165,8 +235,10 @@ final class FindBarView: NSVisualEffectView, NSSearchFieldDelegate, NSTextFieldD
         searchField.placeholderString = "Search this document"
         searchField.delegate = self
         searchField.sendsSearchStringImmediately = true
-        searchField.maximumRecents = 8
-        searchField.recentsAutosaveName = "LighTxt.find.recent"
+        // Use only submitted, size-limited entries from SearchHistory. Do not
+        // let AppKit separately persist partially typed queries.
+        searchField.maximumRecents = 0
+        searchField.recentsAutosaveName = nil
         searchField.setAccessibilityLabel("Find")
         searchField.controlSize = .regular
         searchField.font = NSFont.systemFont(ofSize: 13)
@@ -398,7 +470,7 @@ final class FindBarView: NSVisualEffectView, NSSearchFieldDelegate, NSTextFieldD
         needsLayout = true
     }
 
-    private func applyResolvedAppearance() {
+    @objc private func applyResolvedAppearance() {
         let appearance = effectiveAppearance
         layer?.borderColor = LighTxtTheme.resolved(
             LighTxtTheme.separator,
@@ -457,6 +529,11 @@ final class FindBarView: NSVisualEffectView, NSSearchFieldDelegate, NSTextFieldD
         } else if !usesRegularExpression {
             wholeWordButton.isEnabled = true
         }
+        preferences.remember(.init(
+            regularExpression: usesRegularExpression,
+            caseSensitive: isCaseSensitive,
+            wholeWords: matchesWholeWords
+        ))
         notifyQueryChanged(immediately: true)
         focus(selectAll: false)
     }

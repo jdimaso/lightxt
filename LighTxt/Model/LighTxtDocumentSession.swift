@@ -19,6 +19,7 @@ final class LighTxtDocumentSession: VirtualTextEditorDelegate, CSVMutationEditor
         var documentChanged: ((Int64, Bool) -> Void)?
         var selectionChanged: ((Range<Int64>, Int64, Int) -> Void)?
         var editorViewportChanged: ((Range<Int64>, Int64) -> Void)?
+        var searchRangeExposed: ((Range<Int64>) -> Void)?
         var statusChanged: ((String, Bool, Bool) -> Void)?
         var matchChanged: ((SearchMatch?) -> Void)?
         var findAllCompleted: ((SearchSummary) -> Void)?
@@ -48,6 +49,9 @@ final class LighTxtDocumentSession: VirtualTextEditorDelegate, CSVMutationEditor
     /// that prefix remain immutable until a bounded background pass verifies
     /// the exact snapshot that the editor opened.
     private(set) var isSourceEncodingValidationPending: Bool
+    /// An editing preference, independent of format and encoding restrictions.
+    /// New, converted and recovered working copies stay writable.
+    private(set) var isUserReadOnly = false
     private var scratchBackingURL: URL?
     private var transcodedScratchFile: UnicodeScratchFile?
     private var sourceEncodingValidationCancellation: CancellationToken?
@@ -191,6 +195,8 @@ final class LighTxtDocumentSession: VirtualTextEditorDelegate, CSVMutationEditor
         textEncoding = .utf8
         reopenOptions = prepared.options
         syntaxFileType = prepared.syntaxFileType
+        isUserReadOnly = !isScratchDocument && syntaxFileType != .parquet
+            && LighTxtSettings.shared.files.readOnly
         if case .delimitedText(let delimiter) = prepared.options.format {
             delimitedTextDelimiter = delimiter
         } else {
@@ -387,15 +393,29 @@ final class LighTxtDocumentSession: VirtualTextEditorDelegate, CSVMutationEditor
         guard syntaxFileType != .parquet, lineIndex.progress.totalByteCount > 0 else { return }
         startBackgroundLineScan(maximumWarmupChunks: 1)
     }
-    var isReadOnly: Bool {
-        syntaxFileType == .parquet
-            || isSavingToNewDestination
-            || hasUnresolvedSourceEncoding
-            || isSourceEncodingValidationPending
+    /// A voluntary lock leaves Source, Find, Prettify and navigation available.
+    var canAccessSource: Bool {
+        syntaxFileType != .parquet && !isSavingToNewDestination && isSourceTextValidated
     }
+    var isReadOnly: Bool { isUserReadOnly || !canAccessSource }
+
+    /// Never lock out a pending Save or change access during a transaction.
+    var canChangeReadOnly: Bool {
+        !isScratchDocument && syntaxFileType != .parquet && !hasUnresolvedSourceEncoding
+            && !isSavingToNewDestination && !isMutationSuspended && !isEdited
+    }
+
+    func setUserReadOnly(_ enabled: Bool) {
+        guard canChangeReadOnly, enabled != isUserReadOnly else { return }
+        isUserReadOnly = enabled
+        if !enabled { configureRecoveryCoordinator(isUntitled: false) }
+        callbacks.accessStateChanged?()
+    }
+
     var readOnlyError: LighTxtSessionError {
         if isSavingToNewDestination { return .saveInProgress }
         if isSourceEncodingValidationPending { return .textEncodingValidationInProgress }
+        if isUserReadOnly && !hasUnresolvedSourceEncoding { return .editingLocked }
         return hasUnresolvedSourceEncoding ? .unresolvedTextEncoding : .readOnlyDocument
     }
     var readOnlyNotice: String? {
@@ -676,6 +696,7 @@ final class LighTxtDocumentSession: VirtualTextEditorDelegate, CSVMutationEditor
     func editorDidExpose(byteRange: Range<Int64>) {
         // Deliberately no caching here: the viewport already owns the sole
         // decoded copy and file-backed read buffers remain bounded.
+        callbacks.searchRangeExposed?(byteRange)
     }
 
     func editorDidDiscoverStructure(
@@ -743,6 +764,7 @@ final class LighTxtDocumentSession: VirtualTextEditorDelegate, CSVMutationEditor
         let origin = backwards ? selection.lowerBound : selection.upperBound
         let continuingEmptyMatch = searchUsesRegularExpression
             && currentMatch?.byteRange == origin..<origin
+        let wrap = LighTxtSettings.shared.search.wrapAround
         callbacks.statusChanged?("Searching…", true, false)
         searchController.findOne(
             query: searchQuery,
@@ -750,6 +772,7 @@ final class LighTxtDocumentSession: VirtualTextEditorDelegate, CSVMutationEditor
             from: origin,
             backwards: backwards,
             skippingEmptyMatchAtOrigin: continuingEmptyMatch,
+            wrapAround: wrap,
             options: currentSearchOptions
         ) { [weak self] result in
             guard let self else { return }
@@ -764,7 +787,8 @@ final class LighTxtDocumentSession: VirtualTextEditorDelegate, CSVMutationEditor
                         false
                     )
                 } else {
-                    self.callbacks.statusChanged?("No matches", false, false)
+                    let end = backwards ? "No earlier matches" : "No later matches"
+                    self.callbacks.statusChanged?(wrap ? "No matches" : end, false, false)
                 }
             case let .failure(error):
                 self.currentMatch = nil
@@ -1093,6 +1117,7 @@ final class LighTxtDocumentSession: VirtualTextEditorDelegate, CSVMutationEditor
     }
 
     func markAsScratchBacking() {
+        isUserReadOnly = false
         isScratchDocument = true
         scratchBackingURL = sourceURL
         requiresDestinationSave = true
@@ -1481,6 +1506,7 @@ enum LighTxtSessionError: Error, LocalizedError {
     case documentNavigationInProgress
     case csvMutationUnavailable
     case readOnlyDocument
+    case editingLocked
     case textEncodingValidationInProgress
     case unresolvedTextEncoding
     case parquetExportUnsupported
@@ -1497,6 +1523,8 @@ enum LighTxtSessionError: Error, LocalizedError {
             "CSV row and column operations are available only for CSV documents."
         case .readOnlyDocument:
             "Parquet documents are read-only."
+        case .editingLocked:
+            "To edit this file, turn off Read-Only in the File menu."
         case .textEncodingValidationInProgress:
             "LighTxt is checking the complete file’s UTF-8 encoding before enabling changes."
         case .unresolvedTextEncoding:

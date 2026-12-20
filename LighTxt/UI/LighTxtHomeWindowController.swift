@@ -106,6 +106,9 @@ private final class LighTxtHomeViewController: NSViewController {
         let root = LighTxtHomeRootView()
         root.wantsLayer = true
         root.onAppearanceChange = { [weak self] in self?.applyResolvedAppearance() }
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(applyResolvedAppearance), name: .lighTxtThemeDidChange, object: nil
+        )
         root.setAccessibilityElement(true)
         root.setAccessibilityRole(.group)
         root.setAccessibilityLabel("Open File")
@@ -255,7 +258,7 @@ private final class LighTxtHomeViewController: NSViewController {
         ])
     }
 
-    private func applyResolvedAppearance() {
+    @objc private func applyResolvedAppearance() {
         let appearance = view.effectiveAppearance
         view.layer?.backgroundColor = LighTxtTheme.resolved(
             LighTxtTheme.windowBackground,

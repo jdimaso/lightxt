@@ -81,6 +81,7 @@ private struct ViewportSyntaxInput: Sendable {
     let documentByteCount: Int64
     let fileType: SyntaxFileType
     let limits: SyntaxLimits
+    let highlightMatchingBrackets: Bool
 }
 
 private struct ViewportSyntaxOutput: Sendable {
@@ -90,6 +91,7 @@ private struct ViewportSyntaxOutput: Sendable {
     let highlightedRange: Range<Int64>
     let decorations: [ViewportDecoration]
     let folds: [SyntaxFoldRange]
+    let bracketPairs: [Range<Int>]
 }
 
 /// Syntax parsing is intentionally serialized. Cancelling an obsolete token
@@ -221,6 +223,10 @@ private enum ViewportSyntaxWorker {
             baseByteOffset: absoluteBase,
             limits: input.limits
         )
+        let bracketPairs = input.highlightMatchingBrackets
+            ? matchingBrackets(in: input.data, syntax: highlighted, base: absoluteBase,
+                               firstByte: limits.firstHighlightedByte)
+            : []
         guard !cancellation.isCancelled else { return nil }
 
         return ViewportSyntaxOutput(
@@ -229,8 +235,54 @@ private enum ViewportSyntaxWorker {
             baseByteOffset: input.baseByteOffset,
             highlightedRange: coveredStart..<coveredEnd,
             decorations: decorations,
-            folds: folds.ranges
+            folds: folds.ranges,
+            bracketPairs: bracketPairs
         )
+    }
+
+    /// Pair only bytes for which we have lexical context. A literal brace in
+    /// a JSON string or a SQL comment must never match a structural brace.
+    /// This runs off the main thread once per syntax pass, never per keystroke
+    /// or caret movement. Neither the stack nor the pairs outlive a viewport.
+    private static func matchingBrackets(
+        in data: Data, syntax: SyntaxHighlightResult, base: Int, firstByte: Int
+    ) -> [Range<Int>] {
+        data.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            let end = syntax.wasTruncated ? min(bytes.count, (syntax.spans.last?.range.end ?? base) - base) : bytes.count
+            var stack = [Int]()
+            var pairs = [Range<Int>]()
+            var index = firstByte
+            var spanIndex = 0
+            while index < end {
+                while spanIndex < syntax.spans.count, syntax.spans[spanIndex].range.end <= base + index {
+                    spanIndex += 1
+                }
+                if spanIndex < syntax.spans.count {
+                    let span = syntax.spans[spanIndex]
+                    if span.range.start <= base + index {
+                        switch span.kind {
+                        case .comment, .string, .key, .attributeValue:
+                            index = span.range.end - base
+                            continue
+                        default: break
+                        }
+                    }
+                }
+                switch bytes[index] {
+                case 0x28, 0x5B, 0x7B: stack.append(index)
+                case 0x29, 0x5D, 0x7D:
+                    if let open = stack.popLast() {
+                        let expected: UInt8 = bytes[index] == 0x29 ? 0x28 : bytes[index] - 2
+                        if bytes[open] == expected { pairs.append(open..<(index + 1)) }
+                        else { stack.removeAll(keepingCapacity: true) }
+                    }
+                default: break
+                }
+                index += 1
+            }
+            return pairs
+        }
     }
 }
 
@@ -248,8 +300,13 @@ struct VirtualTextEditorPresentationState: Equatable {
 final class VirtualTextEditorView: NSView, NSTextViewDelegate {
     static let maximumViewportBytes = 512 * 1_024
     private static let maximumUnbrokenLineViewportBytes = 8 * 1_024
+    private static let maximumViewportLineBreaks = 32 * 1_024
     private static let recenterThreshold = 0.13
     private static let decorationBatchSize = 1_024
+
+    /// Set before installing the delegate to avoid decoding the start of a
+    /// large document just to immediately replace it with a distant viewport.
+    var initialSourcePosition: (byteOffset: Int64, horizontalOffset: CGFloat?)?
 
     weak var editorDelegate: VirtualTextEditorDelegate? {
         didSet {
@@ -259,7 +316,17 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
                 selectionAnchor = nil
                 rememberedHorizontalOffset = leadingHorizontalOrigin
                     ?? scrollView.contentView.bounds.minX
-                loadViewport(centeredAt: 0, preferredSelection: nil)
+                if let position = initialSourcePosition, let editorDelegate {
+                    initialSourcePosition = nil
+                    let offset = min(max(0, position.byteOffset), editorDelegate.editorDocumentByteCount)
+                    restorePresentationState(VirtualTextEditorPresentationState(
+                        selection: offset..<offset,
+                        anchorByteOffset: offset,
+                        horizontalOffset: position.horizontalOffset ?? rememberedHorizontalOffset
+                    ))
+                } else {
+                    loadViewport(centeredAt: 0, preferredSelection: nil)
+                }
             }
         }
     }
@@ -271,7 +338,7 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
 
     private var sourceBytes = Data()
     fileprivate private(set) var decoder = ViewportUTF8Map(data: Data())
-    private var viewportRange: Range<Int64> = 0..<0
+    private(set) var viewportRange: Range<Int64> = 0..<0
     private var viewportFirstLine: Int64 = 1
     private var viewportFirstLineStart: Int64 = 0
     private var isApplyingSnapshot = false
@@ -281,13 +348,19 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
     private var syntaxDebounceWork: DispatchWorkItem?
     private var syntaxCancellation: ViewportSyntaxCancellation?
     private var highlightedRange: Range<Int64>?
+    private var hasSyntaxDecorations = false
     private var syntaxGeneration: UInt64 = 0
-    private var fontSize: CGFloat = 13
+    fileprivate private(set) var preferences = LighTxtSettings.shared.editor
+    private var fontSize = LighTxtSettings.shared.editor.pointSize
     private var fontChoice = LighTxtEditorFontChoice.persisted()
     fileprivate var selectionOutsideViewport: Range<Int64>?
     private var selectionAnchor: Int64?
     private var requestedSelectionAfterLoad: Range<Int64>?
     private var usesWrappedLongLineViewport = false
+    private var wrapsText: Bool { usesWrappedLongLineViewport || preferences.wordWrap }
+    private var bracketPairs: [Range<Int>] = []
+    private var markedBrackets: [NSRange] = []
+    private var searchHighlights: [NSRange] = []
     private var appearanceTargetsConfigured = false
     private var isSynchronizingTextGeometry = false
     private var lastGeometryContentWidth: CGFloat = 0
@@ -333,6 +406,14 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
             name: .lighTxtEditorFontDidChange,
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(editorPreferencesDidChange),
+            name: .lighTxtEditorDidChange, object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(themeDidChange),
+            name: .lighTxtThemeDidChange, object: nil
+        )
     }
 
     @available(*, unavailable)
@@ -372,7 +453,7 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
             leadingHorizontalOrigin = scrollView.contentView.bounds.minX
             rememberedHorizontalOffset = scrollView.contentView.bounds.minX
         }
-        guard abs(scrollView.contentSize.width - lastGeometryContentWidth) > 0.5 else { return }
+        guard abs(textViewportSize.width - lastGeometryContentWidth) > 0.5 else { return }
         synchronizeTextViewGeometry()
     }
 
@@ -533,13 +614,43 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
         return (textView.string as NSString).substring(with: range)
     }
 
+    func setTextEditable(_ editable: Bool) {
+        textView.isEditable = editable
+        textView.isSelectable = true
+    }
+
+    /// Search owns the result set. Retain only the intersection with the
+    /// bounded TextKit storage and keep it separate from syntax attributes.
+    func setSearchHighlights(_ ranges: [Range<Int64>]) {
+        let local = ranges.compactMap { range -> NSRange? in
+            let intersection = range.clamped(to: viewportRange)
+            guard !intersection.isEmpty else { return nil }
+            let lower = decoder.utf16Offset(forByteOffset: Int(intersection.lowerBound - viewportRange.lowerBound), bias: .leading)
+            let upper = decoder.utf16Offset(forByteOffset: Int(intersection.upperBound - viewportRange.lowerBound), bias: .trailing)
+            return NSRange(location: lower, length: upper - lower)
+        }
+        guard local != searchHighlights else { return }
+        searchHighlights = local
+        paintSearchHighlights()
+    }
+
+    private func paintSearchHighlights() {
+        guard let layout = textView.layoutManager, let length = textView.textStorage?.length,
+              length > 0, length == decoder.utf16Count else { return }
+        layout.removeTemporaryAttribute(.backgroundColor, forCharacterRange: NSRange(location: 0, length: length))
+        let color = LighTxtTheme.resolved(LighTxtTheme.match, for: effectiveAppearance)
+        for range in searchHighlights {
+            layout.addTemporaryAttribute(.backgroundColor, value: color, forCharacterRange: range)
+        }
+    }
+
     func setFontSize(_ size: CGFloat) {
         fontSize = min(30, max(9, size))
         applySelectedFont(refreshSyntax: true)
     }
 
     func changeFontSize(by delta: CGFloat) { setFontSize(fontSize + delta) }
-    func resetFontSize() { setFontSize(13) }
+    func resetFontSize() { setFontSize(preferences.pointSize) }
 
     /// Releases only the bounded viewport's copied UTF-8/UTF-16 text, syntax
     /// decorations, and TextKit glyph/layout storage. Every accepted edit has
@@ -558,6 +669,7 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
         reloadWork?.cancel()
         reloadWork = nil
         _ = invalidateSyntaxAnalysis()
+        searchHighlights.removeAll()
         requestedSelectionAfterLoad = nil
 
         isApplyingSnapshot = true
@@ -660,15 +772,15 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
         )
         scrollView.contentView.postsBoundsChangedNotifications = true
         scrollView.hasVerticalRuler = true
-        scrollView.rulersVisible = true
+        scrollView.rulersVisible = preferences.showLineNumbers
         rulerView.font = fontChoice.font(ofSize: max(9, fontSize - 2))
         scrollView.verticalRulerView = rulerView
         // The clip view's true visual leading edge is one ruler width before
         // document x=0. Derive it from the ruler instead of sampling bounds
         // during layout: a newly attached, constraint-sized editor can report
         // x=0 for one pass and would then permanently clip the first 56 points.
-        leadingHorizontalOrigin = -rulerView.ruleThickness
-        rememberedHorizontalOffset = -rulerView.ruleThickness
+        leadingHorizontalOrigin = preferences.showLineNumbers ? -rulerView.ruleThickness : 0
+        rememberedHorizontalOffset = leadingHorizontalOrigin ?? 0
         addSubview(scrollView)
 
         virtualScroller.translatesAutoresizingMaskIntoConstraints = false
@@ -696,6 +808,10 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
         ])
     }
 
+    @objc private func themeDidChange() {
+        applyResolvedAppearance()
+    }
+
     private func applyResolvedAppearance(refreshSyntax: Bool = true) {
         guard appearanceTargetsConfigured else { return }
         let appearance = effectiveAppearance
@@ -709,6 +825,7 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
         ]
         scrollView.backgroundColor = background
         applyPlainTextAppearance(appearance: appearance)
+        if !searchHighlights.isEmpty { paintSearchHighlights() }
         rulerView.applyResolvedAppearance(appearance)
         textView.needsDisplay = true
         needsDisplay = true
@@ -718,21 +835,32 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
         }
     }
 
+    /// NSScrollView can include the ruler in contentSize, publishing its
+    /// actual occupancy as a clip inset. Wrapped text must end before it.
+    private var textViewportSize: NSSize {
+        var size = scrollView.contentSize
+        if wrapsText {
+            let insets = scrollView.contentView.contentInsets
+            size.width = max(1, size.width - insets.left - insets.right)
+        }
+        return size
+    }
+
     private func synchronizeTextViewGeometry() {
         guard !isSynchronizingTextGeometry else { return }
         isSynchronizingTextGeometry = true
         defer { isSynchronizingTextGeometry = false }
-        let contentSize = scrollView.contentSize
+        let contentSize = textViewportSize
         guard contentSize.width > 0, contentSize.height > 0 else { return }
         lastGeometryContentWidth = contentSize.width
         textView.minSize = contentSize
-        if usesWrappedLongLineViewport {
+        if wrapsText {
             textView.maxSize = NSSize(
                 width: contentSize.width,
                 height: CGFloat.greatestFiniteMagnitude
             )
             textView.textContainer?.containerSize = NSSize(
-                width: contentSize.width,
+                width: max(1, contentSize.width - 2 * textView.textContainerInset.width),
                 height: CGFloat.greatestFiniteMagnitude
             )
         } else {
@@ -742,7 +870,7 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
             )
         }
         var provisional = textView.frame.size
-        provisional.width = usesWrappedLongLineViewport
+        provisional.width = wrapsText
             ? contentSize.width
             : max(contentSize.width, provisional.width)
         provisional.height = max(contentSize.height, provisional.height)
@@ -753,7 +881,7 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
         layoutManager.ensureLayout(for: textContainer)
         let used = layoutManager.usedRect(for: textContainer)
         let insets = textView.textContainerInset
-        let width = usesWrappedLongLineViewport
+        let width = wrapsText
             ? contentSize.width
             : max(contentSize.width, ceil(used.maxX + insets.width * 2))
         let height = max(contentSize.height, ceil(used.maxY + insets.height * 2))
@@ -764,7 +892,7 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
         // view, losing horizontal position. Publish the measured extent as the
         // minimum until the next snapshot/geometry measurement resets it.
         textView.minSize = NSSize(
-            width: usesWrappedLongLineViewport ? contentSize.width : width,
+            width: wrapsText ? contentSize.width : width,
             height: contentSize.height
         )
         if target != textView.frame.size {
@@ -773,7 +901,7 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
     }
 
     private func resetTextViewGeometryForSnapshot() {
-        let contentSize = scrollView.contentSize
+        let contentSize = textViewportSize
         let width = max(1, contentSize.width)
         let height = max(1, contentSize.height)
         textView.minSize = NSSize(width: width, height: height)
@@ -782,34 +910,34 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
 
     private func configureTextLayoutForViewport(wrappingLongLines: Bool) {
         usesWrappedLongLineViewport = wrappingLongLines
-        scrollView.hasHorizontalScroller = !wrappingLongLines
-        if !wrappingLongLines {
+        scrollView.hasHorizontalScroller = !wrapsText
+        if !wrapsText {
             LighTxtComfortScroller.install(
                 in: scrollView,
                 vertical: false,
                 horizontal: true
             )
         }
-        textView.isHorizontallyResizable = !wrappingLongLines
+        textView.isHorizontallyResizable = !wrapsText
         // A no-wrap document view owns its measured content width. Leaving
         // `.width` set lets NSScrollView's next tiling pass collapse a wide
         // detached/re-attached editor back to the clip width, destroying the
         // horizontal position we just restored. Wrapped viewports do track
         // the clip width and therefore retain the normal autoresizing mask.
-        textView.autoresizingMask = wrappingLongLines ? [.width] : []
-        textView.textContainer?.widthTracksTextView = wrappingLongLines
+        textView.autoresizingMask = wrapsText ? [.width] : []
+        textView.textContainer?.widthTracksTextView = wrapsText
         textView.textContainer?.lineBreakMode = wrappingLongLines ? .byCharWrapping : .byWordWrapping
 
-        if wrappingLongLines {
+        if wrapsText {
             rememberedHorizontalOffset = leadingHorizontalOrigin
                 ?? scrollView.contentView.bounds.minX
-            let width = max(1, scrollView.contentSize.width)
+            let width = max(1, textViewportSize.width)
             textView.maxSize = NSSize(
                 width: width,
                 height: CGFloat.greatestFiniteMagnitude
             )
             textView.textContainer?.containerSize = NSSize(
-                width: width,
+                width: max(1, width - 2 * textView.textContainerInset.width),
                 height: CGFloat.greatestFiniteMagnitude
             )
         } else {
@@ -837,8 +965,10 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
         let total = max(0, delegate.editorDocumentByteCount)
         let center = min(max(0, requestedOffset), total)
         // Keep typing headroom even when the original file fills the window.
-        let capacity = Int64(total > Self.maximumViewportBytes
-            ? Self.maximumViewportBytes - 16 * 1_024 : Self.maximumViewportBytes)
+        // Wrapping increases the number of line fragments TextKit lays out
+        // per source byte. Keep less offscreen text in that mode.
+        let budget = preferences.wordWrap ? Self.maximumViewportBytes / 2 : Self.maximumViewportBytes
+        let capacity = Int64(total > budget ? budget - 16 * 1_024 : budget)
         var lower = max(0, center - capacity / 2)
         var upper = min(total, lower + capacity)
         lower = max(0, upper - capacity)
@@ -862,10 +992,11 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
             // unusually long lines with a much smaller, still-editable window.
             let longLineCapacity = Int64(Self.maximumUnbrokenLineViewportBytes - 256)
             var usesLongLineViewport = false
+            var lineBreaks = 0
             if bytes.count > Self.maximumUnbrokenLineViewportBytes,
                Self.containsUnbrokenLineLonger(
                    than: Self.maximumUnbrokenLineViewportBytes,
-                   in: bytes
+                   in: bytes, lineBreaks: &lineBreaks
                ) {
                 var narrowLower = max(0, center - longLineCapacity / 2)
                 let narrowUpper = min(total, narrowLower + longLineCapacity)
@@ -880,9 +1011,16 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
                 upper = narrow.upperBound
                 bytes = try delegate.editorReadBytes(in: lower..<upper)
                 usesLongLineViewport = true
+            } else if lineBreaks > Self.maximumViewportLineBreaks {
+                // Dense data (e.g. one ID per line) can otherwise trigger
+                // hundreds of thousands of paragraph layouts in one jump.
+                let range = Self.denseLineWindow(in: bytes, around: Int(center - lower))
+                lower += Int64(range.lowerBound)
+                bytes = bytes.subdata(in: range)
             }
             LighTxtSignpost.end("ViewportRead", bytes: Int64(bytes.count))
 
+            if !searchHighlights.isEmpty { setSearchHighlights([]) }
             sourceBytes = bytes
             decoder = ViewportUTF8Map(data: bytes)
             viewportRange = lower..<(lower + Int64(bytes.count))
@@ -895,8 +1033,7 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
             isApplyingSnapshot = true
             configureTextLayoutForViewport(wrappingLongLines: usesLongLineViewport)
             resetTextViewGeometryForSnapshot()
-            textView.string = decoder.text
-            applyPlainTextAppearance()
+            applyPlainTextAppearance(installingSnapshot: true)
             textView.setSelectedRange(NSRange(location: 0, length: 0))
             synchronizeTextViewGeometry()
 
@@ -908,7 +1045,7 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
             if preferredSelection != nil { updateSelectionStatus() }
             updateVirtualScroller(visibleOffset: center)
             delegate.editorDidLoadViewport(byteRange: viewportRange)
-            delegate.editorDidExpose(byteRange: viewportRange)
+            delegate.editorDidExpose(byteRange: visibleGlobalByteRange)
             startSyntaxAnalysis(generation: generation)
         } catch {
             LighTxtSignpost.end("ViewportRead", bytes: 0)
@@ -965,19 +1102,41 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
 
     private static func containsUnbrokenLineLonger(
         than maximumByteCount: Int,
-        in data: Data
+        in data: Data, lineBreaks: inout Int
     ) -> Bool {
-        guard maximumByteCount >= 0 else { return true }
-        var unbrokenByteCount = 0
-        for byte in data {
-            if byte == 0x0A || byte == 0x0D {
-                unbrokenByteCount = 0
-            } else {
-                unbrokenByteCount += 1
-                if unbrokenByteCount > maximumByteCount { return true }
+        data.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            var start = 0
+            for i in bytes.indices where bytes[i] == 0x0A || bytes[i] == 0x0D {
+                if i - start > maximumByteCount { return true }
+                if bytes[i] != 0x0A || i == 0 || bytes[i - 1] != 0x0D { lineBreaks += 1 }
+                start = i + 1
             }
+            return bytes.count - start > maximumByteCount
         }
-        return false
+    }
+
+    /// Trim on complete line endings so neither UTF-8 scalars nor CRLF
+    /// pairs are split. The center stays resident even at BOF and EOF.
+    private static func denseLineWindow(in data: Data, around center: Int) -> Range<Int> {
+        data.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            func isBreak(_ i: Int) -> Bool {
+                bytes[i] == 0x0A || (bytes[i] == 0x0D && (i + 1 == bytes.count || bytes[i + 1] != 0x0A))
+            }
+            let half = maximumViewportLineBreaks / 2
+            var lower = 0, upper = bytes.count, count = 0
+            for i in (0..<center).reversed() where isBreak(i) {
+                count += 1
+                if count == half { lower = i + 1; break }
+            }
+            count = 0
+            for i in center..<bytes.count where isBreak(i) {
+                count += 1
+                if count == half { upper = i + 1; break }
+            }
+            return lower..<upper
+        }
     }
 
     private static func isUTF8Continuation(_ byte: UInt8) -> Bool {
@@ -1203,6 +1362,7 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
         replacementString: String?
     ) -> Bool {
         guard !isApplyingSnapshot, !isCommittingEdit,
+              textView.isEditable, editorDelegate?.editorAllowsTextMutation == true,
               let localSelection = localUTF16RangeToGlobalBytes(affectedCharRange) else { return isApplyingSnapshot }
 
         let globalRange = affectedCharRange == textView.selectedRange()
@@ -1220,6 +1380,11 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
         do {
             isCommittingEdit = true
             try editorDelegate?.editorReplaceBytes(in: globalRange, with: replacementBytes)
+            // Clear temporary attributes before TextKit shifts their indexes.
+            if !markedBrackets.isEmpty {
+                bracketPairs.removeAll()
+                updateMatchingBrackets()
+            }
 
             let projectedViewportByteCount = sourceBytes.count
                 - pending.localByteRange.count
@@ -1274,6 +1439,7 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
                 + Int64(replacement.bytes.count)
         )
         decoder = ViewportUTF8Map(data: sourceBytes)
+        if !searchHighlights.isEmpty { setSearchHighlights([]) }
         editorDelegate?.editorDidCommitEdit(
             replaced: replacement.globalByteRange,
             insertedByteCount: Int64(replacement.bytes.count)
@@ -1281,6 +1447,7 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
         editorDelegate?.editorDidLoadViewport(byteRange: viewportRange)
         rulerView.needsDisplay = true
         synchronizeTextViewGeometry()
+        editorDelegate?.editorDidExpose(byteRange: visibleGlobalByteRange)
         requestSyntaxAnalysis(debounced: true)
         scheduleRecenterIfNeeded(forceWhenOversized: sourceBytes.count > Self.maximumViewportBytes)
         updateSelectionStatus()
@@ -1295,15 +1462,65 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
         applySelectedFont(refreshSyntax: true)
     }
 
+    @objc private func editorPreferencesDidChange() {
+        let previous = preferences
+        preferences = LighTxtSettings.shared.editor
+        let resized = previous.pointSize != preferences.pointSize
+        let relayout = resized || previous.spacing != preferences.spacing
+            || previous.tabColumns != preferences.tabColumns
+            || previous.wordWrap != preferences.wordWrap
+            || previous.showLineNumbers != preferences.showLineNumbers
+        if relayout {
+            let byte = visibleGlobalByteRange.lowerBound
+            let offset = verticalPosition(forGlobalByteOffset: byte) - scrollView.contentView.bounds.minY
+            let horizontal = rememberedHorizontalOffset - (leadingHorizontalOrigin ?? 0)
+            isApplyingSnapshot = true
+            if resized { fontSize = preferences.pointSize }
+            if previous.showLineNumbers != preferences.showLineNumbers {
+                scrollView.rulersVisible = preferences.showLineNumbers
+                leadingHorizontalOrigin = preferences.showLineNumbers ? -rulerView.ruleThickness : 0
+            }
+            configureTextLayoutForViewport(wrappingLongLines: usesWrappedLongLineViewport)
+            scrollView.tile()
+            applySelectedFont(refreshSyntax: resized)
+            scrollGlobalByteOffset(byte, screenOffset: offset,
+                                   horizontalOffset: (leadingHorizontalOrigin ?? 0) + (wrapsText ? 0 : horizontal))
+            isApplyingSnapshot = false
+            editorDelegate?.editorDidExpose(byteRange: visibleGlobalByteRange)
+        }
+        if previous.highlightMatchingBrackets != preferences.highlightMatchingBrackets {
+            if preferences.highlightMatchingBrackets {
+                if !sourceBytes.isEmpty && !resized { requestSyntaxAnalysis(debounced: false) }
+            } else {
+                bracketPairs.removeAll()
+                updateMatchingBrackets()
+            }
+        }
+        textView.needsDisplay = true
+    }
+
+    private func paragraphStyle(for font: NSFont) -> NSParagraphStyle {
+        let style = NSMutableParagraphStyle()
+        style.tabStops = []
+        style.defaultTabInterval = (" " as NSString).size(withAttributes: [.font: font]).width * CGFloat(preferences.tabColumns)
+        style.lineSpacing = preferences.spacing
+        style.lineBreakMode = usesWrappedLongLineViewport ? .byCharWrapping : .byWordWrapping
+        return style
+    }
+
     private func applySelectedFont(refreshSyntax: Bool) {
         let editorFont = fontChoice.font(ofSize: fontSize)
-        textView.font = editorFont
-        textView.typingAttributes[.font] = editorFont
+        let paragraph = paragraphStyle(for: editorFont)
+        textView.typingAttributes[.paragraphStyle] = paragraph
+        if refreshSyntax {
+            textView.font = editorFont
+            textView.typingAttributes[.font] = editorFont
+        }
         rulerView.font = fontChoice.font(ofSize: max(9, fontSize - 2))
 
         if let storage = textView.textStorage, storage.length > 0 {
             let fullRange = NSRange(location: 0, length: storage.length)
-            storage.addAttribute(.font, value: editorFont, range: fullRange)
+            storage.addAttribute(.paragraphStyle, value: paragraph, range: fullRange)
             textView.layoutManager?.invalidateLayout(
                 forCharacterRange: fullRange,
                 actualCharacterRange: nil
@@ -1316,6 +1533,7 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
 
         if refreshSyntax, !sourceBytes.isEmpty, editorDelegate != nil {
             requestSyntaxAnalysis(debounced: false)
+            if !isApplyingSnapshot { editorDelegate?.editorDidExpose(byteRange: visibleGlobalByteRange) }
         }
     }
 
@@ -1342,6 +1560,7 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
     }
 
     private func updateSelectionStatus() {
+        if preferences.highlightMatchingBrackets { updateMatchingBrackets() }
         let range = selectedGlobalByteRange
         let caret = range.lowerBound
         let location = editorDelegate?.editorLineLocation(at: caret)
@@ -1352,6 +1571,35 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
             line: location.lineNumber,
             column: Int(min(Int64(Int.max), columnBytes)) + 1
         )
+    }
+
+    private func updateMatchingBrackets() {
+        guard let layout = textView.layoutManager, let length = textView.textStorage?.length else { return }
+        for range in markedBrackets where NSMaxRange(range) <= length {
+            layout.removeTemporaryAttribute(.underlineStyle, forCharacterRange: range)
+            layout.removeTemporaryAttribute(.underlineColor, forCharacterRange: range)
+        }
+        markedBrackets.removeAll(keepingCapacity: true)
+        let selection = textView.selectedRange()
+        guard preferences.highlightMatchingBrackets, !bracketPairs.isEmpty, selectionOutsideViewport == nil,
+              selection.length == 0, selection.location <= length, length == decoder.utf16Count else { return }
+        let caret = decoder.byteOffset(forUTF16Offset: selection.location, bias: .leading)
+        for index in [caret - 1, caret] where index >= 0 && index < sourceBytes.count {
+            switch sourceBytes[index] {
+            case 0x28, 0x29, 0x5B, 0x5D, 0x7B, 0x7D: break
+            default: continue
+            }
+            guard let pair = bracketPairs.first(where: { $0.lowerBound == index || $0.upperBound - 1 == index }) else { continue }
+            let accent = LighTxtTheme.resolved(LighTxtTheme.accent, for: effectiveAppearance)
+            for endpoint in [pair.lowerBound, pair.upperBound - 1] {
+                let offset = decoder.utf16Offset(forByteOffset: endpoint, bias: .leading)
+                let range = NSRange(location: offset, length: 1)
+                layout.addTemporaryAttributes([.underlineStyle: NSUnderlineStyle.thick.rawValue, .underlineColor: accent],
+                                              forCharacterRange: range)
+                markedBrackets.append(range)
+            }
+            break
+        }
     }
 
     private func localUTF16RangeToGlobalBytes(_ range: NSRange) -> Range<Int64>? {
@@ -1422,6 +1670,8 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
 
     @discardableResult
     private func invalidateSyntaxAnalysis() -> UInt64 {
+        bracketPairs.removeAll()
+        if !markedBrackets.isEmpty { updateMatchingBrackets() }
         syntaxGeneration &+= 1
         highlightedRange = nil
         syntaxDebounceWork?.cancel()
@@ -1483,7 +1733,8 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
             visibleRange: visibleGlobalByteRange,
             documentByteCount: editorDelegate.editorDocumentByteCount,
             fileType: editorDelegate.editorSyntaxFileType,
-            limits: limits
+            limits: limits,
+            highlightMatchingBrackets: preferences.highlightMatchingBrackets
         )
         ViewportSyntaxWorker.queue.async { [weak self] in
             guard let output = ViewportSyntaxWorker.analyze(input, cancellation: cancellation),
@@ -1512,7 +1763,14 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
             viewportData: output.viewportData,
             viewportBaseOffset: output.baseByteOffset
         )
-        applyPlainTextAppearance()
+        // A new viewport already has its plain attributes. Resetting every
+        // paragraph again discards TextKit's measured height and can scroll
+        // a distant selection to the estimated end of the viewport.
+        if hasSyntaxDecorations { applyPlainTextAppearance() }
+        if preferences.highlightMatchingBrackets {
+            bracketPairs = output.bracketPairs
+            updateMatchingBrackets()
+        }
         applyDecorationBatch(
             output.decorations,
             startingAt: 0,
@@ -1520,25 +1778,27 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
         )
     }
 
-    private func applyPlainTextAppearance(appearance: NSAppearance? = nil) {
+    private func applyPlainTextAppearance(appearance: NSAppearance? = nil, installingSnapshot: Bool = false) {
         guard let storage = textView.textStorage else { return }
+        hasSyntaxDecorations = false
         let appearance = appearance ?? effectiveAppearance
         let font = fontChoice.font(ofSize: fontSize)
         let primary = LighTxtTheme.resolved(LighTxtTheme.primaryText, for: appearance)
-        textView.typingAttributes = [
+        let attributes: [NSAttributedString.Key: Any] = [
             .font: font,
+            .paragraphStyle: paragraphStyle(for: font),
             .foregroundColor: primary
         ]
-        guard storage.length > 0 else {
-            textView.needsDisplay = true
-            return
+        textView.typingAttributes = attributes
+        if installingSnapshot {
+            // Install text and paragraph metrics in one storage edit so a
+            // virtual jump never lays out a window twice with different styles.
+            storage.setAttributedString(NSAttributedString(string: decoder.text, attributes: attributes))
+        } else if storage.length > 0 {
+            let fullRange = NSRange(location: 0, length: storage.length)
+            storage.setAttributes(attributes, range: fullRange)
+            textView.layoutManager?.invalidateDisplay(forCharacterRange: fullRange)
         }
-        let fullRange = NSRange(location: 0, length: storage.length)
-        storage.setAttributes([
-            .font: font,
-            .foregroundColor: primary
-        ], range: fullRange)
-        textView.layoutManager?.invalidateDisplay(forCharacterRange: fullRange)
         textView.needsDisplay = true
     }
 
@@ -1553,6 +1813,11 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
         let end = min(decorations.count, start + Self.decorationBatchSize)
         guard start < end else { return }
 
+        hasSyntaxDecorations = true
+        // A batch may have thousands of spans but only a few styles.
+        // Resolve installed fonts and dynamic colors once for each style.
+        var styles: [SyntaxSemanticKind: [NSAttributedString.Key: Any]] = [:]
+        let appearance = effectiveAppearance
         storage.beginEditing()
         for decoration in decorations[start..<end] {
             let location = decoration.utf16Location
@@ -1562,17 +1827,19 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
             let range = NSRange(location: location, length: length)
             switch decoration.kind {
             case .semantic(let kind):
-                var attributes = SyntaxPalette.attributes(
-                    for: kind,
-                    appearance: effectiveAppearance
-                )
-                switch kind {
-                case .heading, .keyword, .key, .tag:
-                    attributes[.font] = fontChoice.font(ofSize: fontSize, emphasized: true)
-                default:
-                    break
+                if let attributes = styles[kind] {
+                    storage.addAttributes(attributes, range: range)
+                } else {
+                    var attributes = SyntaxPalette.attributes(for: kind, appearance: appearance)
+                    switch kind {
+                    case .heading, .keyword, .key, .tag:
+                        attributes[.font] = fontChoice.font(ofSize: fontSize, emphasized: true)
+                    default:
+                        break
+                    }
+                    styles[kind] = attributes
+                    storage.addAttributes(attributes, range: range)
                 }
-                storage.addAttributes(attributes, range: range)
             case .diagnostic(let message):
                 storage.addAttributes([
                     .underlineStyle: NSUnderlineStyle.patternDot.rawValue | NSUnderlineStyle.single.rawValue,
@@ -1665,15 +1932,16 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
         guard let delegate = editorDelegate else { return }
         let total = delegate.editorDocumentByteCount
         var value = sender.doubleValue
+        let page = Double(max(1, viewportRange.count)) / Double(max(1, total))
         switch sender.hitPart {
         case .decrementLine:
-            value -= max(0.000_001, Double(Self.maximumViewportBytes / 8) / Double(max(1, total)))
+            value -= page / 8
         case .incrementLine:
-            value += max(0.000_001, Double(Self.maximumViewportBytes / 8) / Double(max(1, total)))
+            value += page / 8
         case .decrementPage:
-            value -= max(0.000_01, Double(Self.maximumViewportBytes) / Double(max(1, total)))
+            value -= page
         case .incrementPage:
-            value += max(0.000_01, Double(Self.maximumViewportBytes) / Double(max(1, total)))
+            value += page
         default:
             break
         }
@@ -1687,6 +1955,7 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
             isApplyingSnapshot = false
             let visible = visibleGlobalByteRange
             updateVirtualScroller(visibleOffset: visible.lowerBound)
+            delegate.editorDidExpose(byteRange: visible)
             refreshVisibleSyntaxIfNeeded(visible)
             return
         }
@@ -1718,6 +1987,123 @@ final class VirtualTextEditorView: NSView, NSTextViewDelegate {
 @MainActor
 private final class DocumentSelectionTextView: NSTextView {
     weak var virtualEditor: VirtualTextEditorView?
+
+    override func insertTab(_ sender: Any?) {
+        guard let editor = virtualEditor, editor.preferences.insertSpaces, editor.canChangeSelectedText,
+              !hasMarkedText(), let string = textStorage?.mutableString else {
+            super.insertTab(sender)
+            return
+        }
+        let tab = editor.preferences.tabColumns
+        let caret = selectedRange().location
+        let start = string.lineRange(for: NSRange(location: caret, length: 0)).location
+        var column = 0
+        for character in string.substring(with: NSRange(location: start, length: caret - start)) {
+            column += character == "\t" ? tab - column % tab : 1
+        }
+        insertText(String(repeating: " ", count: tab - column % tab), replacementRange: selectedRange())
+    }
+
+    override func insertNewline(_ sender: Any?) {
+        guard let editor = virtualEditor, editor.preferences.autoIndent, editor.canChangeSelectedText,
+              editor.selectionOutsideViewport == nil, !hasMarkedText(), let string = textStorage?.mutableString else {
+            super.insertNewline(sender)
+            return
+        }
+        let caret = selectedRange().location
+        var start = 0, contents = 0, end = 0
+        string.getLineStart(&start, end: &end, contentsEnd: &contents, for: NSRange(location: caret, length: 0))
+        var stop = start
+        while stop < caret, string.character(at: stop) == 9 || string.character(at: stop) == 32 { stop += 1 }
+        let indentation = string.substring(with: NSRange(location: start, length: stop - start))
+        if end == contents, start > 0 {
+            string.getLineStart(nil, end: &end, contentsEnd: &contents, for: NSRange(location: start - 1, length: 0))
+        }
+        let newline = end > contents ? string.substring(with: NSRange(location: contents, length: end - contents)) : "\n"
+        insertText(newline + indentation, replacementRange: selectedRange())
+    }
+
+    override func drawBackground(in rect: NSRect) {
+        super.drawBackground(in: rect)
+        guard let editor = virtualEditor, editor.preferences.highlightCurrentLine,
+              editor.selectionOutsideViewport == nil, selectedRange().length == 0,
+              let layout = layoutManager, let storage = textStorage else { return }
+        let caret = selectedRange().location
+        let line: NSRect
+        if caret == storage.length, layout.extraLineFragmentTextContainer != nil {
+            line = layout.extraLineFragmentRect
+        } else {
+            guard storage.length > 0 else { return }
+            let glyph = layout.glyphIndexForCharacter(at: min(caret, storage.length - 1))
+            line = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+        }
+        LighTxtTheme.resolved(LighTxtTheme.currentLine, for: effectiveAppearance).setFill()
+        NSRect(x: rect.minX, y: textContainerOrigin.y + line.minY, width: rect.width, height: line.height)
+            .intersection(rect).fill()
+    }
+
+    /// Draw markers without inserting characters or changing tab stops,
+    /// selection, wrapping, copied text, or byte coordinates.
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard let editor = virtualEditor, editor.preferences.showInvisibles,
+              let layout = layoutManager, let container = textContainer,
+              let string = textStorage?.mutableString, let font else { return }
+        let origin = textContainerOrigin
+        let clip = dirtyRect.intersection(visibleRect).offsetBy(dx: -origin.x, dy: -origin.y)
+        guard !clip.isEmpty else { return }
+        let glyphs = layout.glyphRange(forBoundingRect: clip, in: container)
+        let width = (" " as NSString).size(withAttributes: [.font: font]).width
+        let color = LighTxtTheme.resolved(LighTxtTheme.secondaryText, for: effectiveAppearance).withAlphaComponent(0.65)
+        let marks = NSBezierPath()
+        var dots = [CGRect]()
+        // TextKit's bounding range includes the invisible tail of every
+        // wide row. Binary search physical positions only when glyphs are
+        // ordered left to right. Mixed-direction rows need individual checks.
+        let ascii = editor.decoder.data.count == editor.decoder.utf16Count
+        layout.enumerateLineFragments(forGlyphRange: glyphs) { line, used, _, row, _ in
+            var visible = row
+            if ascii && (used.minX < clip.minX || used.maxX > clip.maxX) {
+                func bound(_ x: CGFloat) -> Int {
+                    var lower = row.location, upper = NSMaxRange(row)
+                    while lower < upper {
+                        let middle = lower + (upper - lower) / 2
+                        if line.minX + layout.location(forGlyphAt: middle).x < x { lower = middle + 1 }
+                        else { upper = middle }
+                    }
+                    return lower
+                }
+                let left = bound(clip.minX - width)
+                let right = bound(clip.maxX + width)
+                visible = NSRange(location: left, length: max(0, right - left))
+            }
+            guard visible.length > 0 else { return }
+            let chars = layout.characterRange(forGlyphRange: visible, actualGlyphRange: nil)
+            for i in chars.location..<NSMaxRange(chars) {
+                let ch = string.character(at: i)
+                guard ch == 32 || ch == 9 || ch == 10 || ch == 13 || ch == 0x85 || ch == 0x2028 || ch == 0x2029 else { continue }
+                if ch == 10, i > 0, string.character(at: i - 1) == 13 { continue }
+                let glyph = layout.glyphIndexForCharacter(at: i)
+                let x = line.minX + layout.location(forGlyphAt: glyph).x
+                guard x + width >= clip.minX, x <= clip.maxX else { continue }
+                let center = NSPoint(x: x + origin.x + width / 2, y: line.midY + origin.y)
+                if ch == 32 {
+                    dots.append(NSRect(x: center.x - 1, y: center.y - 1, width: 2, height: 2))
+                } else {
+                    let dx = (ch == 9 ? 1 : -1) * min(4, width * 0.36)
+                    marks.move(to: NSPoint(x: center.x - dx, y: center.y - (ch == 9 ? 0 : 4)))
+                    marks.line(to: NSPoint(x: center.x - dx, y: center.y))
+                    marks.line(to: NSPoint(x: center.x + dx, y: center.y))
+                    marks.line(to: NSPoint(x: center.x, y: center.y - 2))
+                    marks.move(to: NSPoint(x: center.x + dx, y: center.y))
+                    marks.line(to: NSPoint(x: center.x, y: center.y + 2))
+                }
+            }
+        }
+        color.set()
+        marks.stroke()
+        NSGraphicsContext.current?.cgContext.fill(dots)
+    }
 
     override func moveToBeginningOfDocument(_ sender: Any?) {
         guard let virtualEditor else { super.moveToBeginningOfDocument(sender); return }

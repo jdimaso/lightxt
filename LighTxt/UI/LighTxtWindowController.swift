@@ -13,6 +13,44 @@ private nonisolated enum JSONSidebarPathComponent: Sendable {
     case unavailable
 }
 
+fileprivate enum OpeningPresentation {
+    case source, view, prettified, end, follow
+
+    @MainActor
+    init(document: LighTxtDocument, preferences: FilePreferences) {
+        let session = document.session
+        if let recovery = session.restoredRecoveryMetadata {
+            let mode = recovery.window?.presentationMode.flatMap(Int.init)
+            self = mode == DocumentPresentationMode.view.rawValue || session.syntaxFileType == .parquet
+                ? .view : .source
+            return
+        }
+        // A log may be recognized as delimited text or JSON. Honor explicit
+        // Open As choices and never try to show Parquet as editable text.
+        if session.syntaxFileType != .parquet,
+           document.fileURL?.pathExtension.lowercased() == "log",
+           session.reopenOptions.format == .automatic || session.syntaxFileType == .plainText,
+           preferences.logs != .beginning {
+            self = preferences.logs == .follow ? .follow : .end
+            return
+        }
+        switch session.syntaxFileType {
+        case .json:
+            switch preferences.json {
+            case .source: self = .source
+            case .tree: self = .view
+            case .prettified: self = .prettified
+            }
+        case .jsonLines: self = preferences.jsonLines == .records ? .view : .source
+        case .markdown: self = preferences.markdown == .preview ? .view : .source
+        case .yaml: self = preferences.yaml == .prettified ? .prettified : .source
+        case .csv: self = preferences.csv == .table ? .view : .source
+        case .parquet: self = .view
+        case .plainText, .xml, .sql: self = .source
+        }
+    }
+}
+
 private nonisolated enum JSONSidebarCopyRequest: Sendable, Equatable {
     case value
     case object
@@ -80,7 +118,9 @@ final class LighTxtWindowController: NSWindowController, NSWindowDelegate {
 
     init(document: LighTxtDocument) {
         let initialSize = Self.initialContentSize()
-        editorViewController = LighTxtEditorViewController(document: document)
+        let editor = LighTxtEditorViewController(document: document)
+        editorViewController = editor
+        followsEndOfFile = editor.opensFollowingEnd
         preferredInitialContentSize = initialSize
         needsInitialExpandedFrame = true
         let window = NSWindow(
@@ -97,10 +137,9 @@ final class LighTxtWindowController: NSWindowController, NSWindowDelegate {
         window.sharingType = .readOnly
         window.minSize = NSSize(width: 1_000, height: 560)
         window.collectionBehavior = [.fullScreenPrimary, .managed]
-        // Keep each document independently virtualized while honoring the
-        // user's macOS preference for opening document windows as tabs.
+        // AppKit manages tab groups and keeps each document independent.
         window.tabbingIdentifier = "app.lightext.LighTxt.document"
-        window.tabbingMode = .automatic
+        window.tabbingMode = LighTxtSettings.shared.files.openIn.tabbingMode
         window.contentViewController = editorViewController
         // Do not attach AppKit frame autosave here. Older releases persisted a
         // 700 × 460 fitting frame and AppKit reapplied it every time the
@@ -196,7 +235,14 @@ final class LighTxtWindowController: NSWindowController, NSWindowDelegate {
         editorViewController.persistRecoveryMetadata()
     }
 
+    func rememberFilePosition() {
+        guard LighTxtSettings.shared.files.rememberPositions,
+              let url = (document as? LighTxtDocument)?.fileURL else { return }
+        editorViewController.readingPosition?.save(for: url)
+    }
+
     func windowWillClose(_ notification: Notification) {
+        rememberFilePosition()
         inactiveResidentPurgeWorkItem?.cancel()
         inactiveResidentPurgeWorkItem = nil
         externalFileMonitor?.stop()
@@ -393,6 +439,7 @@ final class LighTxtWindowController: NSWindowController, NSWindowDelegate {
             return
         }
 
+        rememberFilePosition()
         document.replaceContentsForNavigation(with: pending.url, openOptions: pending.openOptions) { [weak self] error in
             self?.pendingNavigation = nil
             if let error {
@@ -407,9 +454,10 @@ final class LighTxtWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
-    private func installFreshEditor(for document: LighTxtDocument) {
+    private func installFreshEditor(for document: LighTxtDocument, reloadPresentation: OpeningPresentation? = nil) {
         editorViewController.prepareForWindowClose()
-        let replacement = LighTxtEditorViewController(document: document)
+        let replacement = LighTxtEditorViewController(document: document, reloadPresentation: reloadPresentation)
+        if reloadPresentation == nil { followsEndOfFile = replacement.opensFollowingEnd }
         editorViewController = replacement
         let preservedFrame = window?.frame
         window?.contentViewController = replacement
@@ -720,7 +768,12 @@ final class LighTxtWindowController: NSWindowController, NSWindowDelegate {
                 }
                 return
             }
-            self.installFreshEditor(for: document)
+            // Keep the user's current presentation on refresh. A growing log
+            // must read the tail directly, even if sniffed as a CSV or JSON.
+            let mode = self.editorViewController.presentationForReload(
+                fileType: document.session.syntaxFileType, scrollToEnd: scrollToEnd
+            )
+            self.installFreshEditor(for: document, reloadPresentation: mode)
             if let latest = self.latestExternalFileChange, latest != requestedChange {
                 self.presentExternalFileDecision(latest)
                 return
@@ -745,7 +798,6 @@ final class LighTxtWindowController: NSWindowController, NSWindowDelegate {
             }
             latestExternalFileChange = nil
             editorViewController.dismissExternalChange()
-            if scrollToEnd { editorViewController.scrollToEndOfDocument() }
         }
         return true
     }
@@ -1058,6 +1110,8 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
         return coordinator
     }()
     private weak var installedPrimaryContentView: NSView?
+    private lazy var headerHeight = header.heightAnchor.constraint(equalToConstant: LighTxtSettings.shared.density.headerHeight)
+    private lazy var statusHeight = statusBar.heightAnchor.constraint(equalToConstant: LighTxtSettings.shared.density.statusHeight)
     private var findHeightConstraint: NSLayoutConstraint!
     private var externalBannerHeightConstraint: NSLayoutConstraint!
     private var structureIsVisible = false
@@ -1076,6 +1130,7 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
     }
     private var searchPreviewGeneration: UInt64 = 0
     private var searchPreviewCancellation: CancellationToken?
+    private var sourceHighlightSearch: DocumentSearchController?
     private var viewSearchOriginRange: Range<Int64>?
     private var structureSearchResultsByRange: [Range<Int64>: StructureSearchResult] = [:]
     private var focusedStructureSearchRange: Range<Int64>?
@@ -1114,6 +1169,12 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
     private var prettifyGeneration: UInt64 = 0
     private var prettifyCancellation: CancellationToken?
     private var prettifySourceRevision: UInt64?
+    private let openingPresentation: OpeningPresentation
+    private var openingPosition: RememberedFilePosition?
+    private var waitingToPrettify = false
+    private var pendingPrettifiedY: CGFloat?
+    private var pendingTreeAnchor: (byte: Int64, record: Int64?, remainingPages: Int)?
+    var opensFollowingEnd: Bool { openingPresentation == .follow }
 
     private var isPrettifyPreviewActive: Bool {
         installedPrimaryContentView === prettifiedViewportView
@@ -1129,11 +1190,87 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
     /// document workflow and generic AppKit presentation must be skipped.
     var documentErrorHandler: ((Error) -> Bool)?
 
-    init(document: LighTxtDocument) {
+    convenience init(document: LighTxtDocument) {
+        self.init(document: document, reloadPresentation: nil)
+    }
+
+    fileprivate init(document: LighTxtDocument, reloadPresentation: OpeningPresentation?) {
         self.document = document
         self.session = document.session
         self.observedSyntaxFileType = document.session.syntaxFileType
+        let preferences = LighTxtSettings.shared.files
+        openingPresentation = reloadPresentation ?? OpeningPresentation(document: document, preferences: preferences)
+        if preferences.rememberPositions, reloadPresentation == nil,
+           document.session.restoredRecoveryMetadata == nil, let url = document.fileURL {
+            openingPosition = RememberedFilePosition.load(for: url)
+        }
         super.init(nibName: nil, bundle: nil)
+    }
+
+    fileprivate func presentationForReload(fileType: SyntaxFileType, scrollToEnd: Bool) -> OpeningPresentation {
+        if scrollToEnd, fileType != .parquet { return .end }
+        if fileType != session.syntaxFileType { return Self.prefersViewMode(for: fileType) ? .view : .source }
+        if presentationMode == .view { return .view }
+        return isPrettifyPreviewActive ? .prettified : .source
+    }
+
+    var readingPosition: RememberedFilePosition? {
+        guard isViewLoaded else { return nil }
+        if presentationMode == .edit {
+            if isPrettifyPreviewActive, let detachedEditorPresentationState {
+                return .prettified(byte: detachedEditorPresentationState.anchorByteOffset,
+                                   vertical: prettifiedViewportView.verticalScrollPosition)
+            }
+            let state = editorView.capturePresentationState()
+            return .source(byte: state.anchorByteOffset, horizontal: state.horizontalOffset)
+        }
+        if let preview = installedPrimaryContentView as? MarkdownPreviewView {
+            return .markdown(byte: preview.currentSourceOffset)
+        }
+        if let table = installedPrimaryContentView as? CSVTableView, let row = table.firstVisibleRow {
+            return .table(row: row)
+        }
+        if let table = installedPrimaryContentView as? ParquetTableView, let row = table.firstVisibleRow {
+            return .table(row: row)
+        }
+        guard session.syntaxFileType.hasJSONTree,
+              let anchor = structureSidebar.firstVisibleTreePosition else { return nil }
+        let record = session.syntaxFileType == .jsonLines
+            ? firstDisplayedJSONRecord + Int64(anchor.rootChildIndex) : nil
+        return .tree(byte: anchor.byte, record: record)
+    }
+
+    private func prepareOpeningPosition() {
+        switch openingPresentation {
+        case .end, .follow:
+            editorView.initialSourcePosition = (session.byteCount, nil)
+        case .source, .prettified:
+            switch openingPosition {
+            case let .source(byte, horizontal):
+                editorView.initialSourcePosition = (byte, horizontal)
+            case let .prettified(byte, vertical):
+                editorView.initialSourcePosition = (byte, nil)
+                if openingPresentation == .prettified { pendingPrettifiedY = vertical }
+            default: break
+            }
+        case .view:
+            switch openingPosition {
+            case let .markdown(byte) where session.syntaxFileType == .markdown:
+                markdownPreviewView.initialSourceOffset = byte
+            case let .tree(byte, record) where session.syntaxFileType.hasJSONTree:
+                // Follow just one path through lazy pages. Never scan an entire
+                // large array or reconstruct every previously expanded branch.
+                pendingTreeAnchor = (byte, record, 4)
+            default: break
+            }
+        }
+    }
+
+    private func openPrettifiedIfReady() {
+        guard waitingToPrettify, !session.isSourceEncodingValidationPending else { return }
+        waitingToPrettify = false
+        guard session.canAccessSource, presentationMode == .edit, findBar.isHidden else { return }
+        beginPrettifyPreview()
     }
 
     @available(*, unavailable)
@@ -1150,6 +1287,7 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
     }
 
     func prepareForWindowClose() {
+        stopSourceHighlights()
         jsonExportCancellation?.cancel()
         jsonExportCancellation = nil
         (view.window?.attachedSheet as? JSONArrayTablePanel)?.dismiss()
@@ -1180,6 +1318,7 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
         }
         guard accepted else { return false }
 
+        sourceHighlightSearch?.cancel()
         _ = session.purgeRebuildableResidentMemory()
         if session.syntaxFileType.hasJSONTree {
             jsonRebuildWork?.cancel()
@@ -1215,13 +1354,18 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
     override func viewDidLoad() {
         super.viewDidLoad()
         findBar.findDelegate = self
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(searchPreferencesDidChange), name: .lighTxtSearchDidChange, object: nil
+        )
         structureSidebar.delegate = self
         searchResultsSidebar.delegate = self
         searchContextSidebar.delegate = self
         navigationHost.onSelectResults = { [weak self] results in
             self?.selectNavigationTab(results: results)
         }
+        prepareOpeningPosition()
         editorView.editorDelegate = session
+        editorView.setTextEditable(!session.isReadOnly)
         statusBar.onGoToLine = { [weak self] position, completion in
             guard let self else { completion("This document is no longer open."); return }
             if self.presentationMode == .view, self.session.syntaxFileType == .jsonLines {
@@ -1284,12 +1428,22 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
         installJSONStructureCallbacks()
         observeSaveProgress()
         refreshChrome()
-        if Self.prefersViewMode(for: session.syntaxFileType) {
+        if openingPresentation == .view {
             setPresentationMode(.view, notifyIntegration: false)
+            if case let .table(row) = openingPosition, row > 0 {
+                (installedPrimaryContentView as? CSVTableView)?.restoreVisibleRow(row)
+                (installedPrimaryContentView as? ParquetTableView)?.restoreVisibleRow(row)
+            }
         } else {
             header.presentationMode = .edit
-            statusBar.updateByteWindow(0..<min(Int64(VirtualTextEditorView.maximumViewportBytes), session.byteCount), totalByteCount: session.byteCount)
+            lastEditorViewport = editorView.viewportRange
+            statusBar.updateByteWindow(lastEditorViewport, totalByteCount: session.byteCount)
+            if openingPresentation == .prettified {
+                waitingToPrettify = true
+                openPrettifiedIfReady()
+            }
         }
+        openingPosition = nil
     }
 
     override func viewDidAppear() {
@@ -1312,7 +1466,7 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
             edited: isEdited,
             structureAvailable: canToggleStructure
         )
-        let textDocument = !session.isReadOnly
+        let textDocument = session.canAccessSource
         let viewLabel: String
         switch session.syntaxFileType {
         case .csv, .parquet: viewLabel = "Table"
@@ -1324,9 +1478,12 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
         header.setPresentationLabels(view: viewLabel)
         let hasDistinctView = Self.prefersViewMode(for: session.syntaxFileType)
         header.setPresentationChoicesVisible(hasDistinctView)
-        let canEditPresentation = textDocument && !isPrettifyPreviewActive
+        let canEditPresentation = !session.isReadOnly && !isPrettifyPreviewActive
             && (presentationMode == .edit || isCSVViewPresentation || !hasDistinctView)
-        header.setPresentationEditable(canEditPresentation)
+        header.setPresentationEditable(
+            canEditPresentation,
+            reason: session.isUserReadOnly ? session.readOnlyError.localizedDescription : nil
+        )
         statusBar.setDocumentState(edited: isEdited, readOnly: !canEditPresentation)
         navigationHost.setOutlineAvailable(Self.supportsStructure(for: session.syntaxFileType))
         if presentationMode == .edit {
@@ -1415,7 +1572,16 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
         view.needsLayout = true
     }
 
+    @objc private func updateInterfaceDensity() {
+        let density = LighTxtSettings.shared.density
+        headerHeight.constant = density.headerHeight
+        statusHeight.constant = density.statusHeight
+    }
+
     private func configureLayout() {
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(updateInterfaceDensity), name: .lighTxtDensityDidChange, object: nil
+        )
         [header, findBar, externalChangeBanner, workspaceSplitView, statusBar].forEach {
             $0.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview($0)
@@ -1449,7 +1615,7 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
             header.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             header.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             header.topAnchor.constraint(equalTo: view.topAnchor),
-            header.heightAnchor.constraint(equalToConstant: 60),
+            headerHeight,
 
             findBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             findBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
@@ -1464,7 +1630,7 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
             statusBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             statusBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             statusBar.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            statusBar.heightAnchor.constraint(equalToConstant: 27),
+            statusHeight,
 
             workspaceSplitView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             workspaceSplitView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
@@ -1522,7 +1688,7 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
             self?.currentColumn = column
             if let self, self.presentationMode == .edit {
                 self.statusBar.updatePosition(line: line, column: column, selectionByteCount: Int64(range.count))
-                self.statusBar.configureLineNavigation(currentLine: line, totalLines: self.session.totalLineCount, enabled: !self.session.isReadOnly)
+                self.statusBar.configureLineNavigation(currentLine: line, totalLines: self.session.totalLineCount, enabled: self.session.canAccessSource)
             }
             self?.persistRecoveryMetadata()
         }
@@ -1539,8 +1705,13 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
         }
         session.callbacks.accessStateChanged = { [weak self] in
             guard let self else { return }
+            self.editorView.setTextEditable(!self.session.isReadOnly)
+            if self.session.isReadOnly { self.pendingCSVReplaceCurrent = nil }
+            self.findBar.presentation = self.findBarPresentation
+            if !self.findBar.isHidden { self.findHeightConstraint.constant = self.findBar.preferredHeight }
             self.refreshChrome()
             (self.installedPrimaryContentView as? CSVTableView)?.refreshDocumentAccessState()
+            self.openPrettifiedIfReady()
         }
         session.callbacks.matchChanged = { [weak self] match in
             guard let self else { return }
@@ -2341,7 +2512,11 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
         jsonNodeBySidebarIdentifier[identifier] = root
         jsonRootSidebarIdentifier = identifier
         if index.isJSONLines {
-            firstDisplayedJSONRecord = requestedRecord ?? 1
+            if requestedRecord != nil { pendingTreeAnchor = nil }
+            let savedRecord = pendingTreeAnchor?.record.flatMap { record in
+                index.recordCursor(forOneBasedRecord: record) == nil ? nil : record
+            }
+            firstDisplayedJSONRecord = requestedRecord ?? savedRecord ?? 1
             revealFirstJSONRecordAfterJump = requestedRecord != nil
             jsonCursorByParentIdentifier[identifier] = index.recordCursor(forOneBasedRecord: firstDisplayedJSONRecord)
             updateJSONRecordPosition()
@@ -2471,6 +2646,12 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
     }
 
     @objc func showFindPanel(_ sender: Any?) {
+        let selection = LighTxtSettings.shared.search.useSelection && presentationMode == .edit && !isPrettifyPreviewActive
+            ? editorView.useSelectionForFind() : nil
+        presentFindPanel(selection: selection, escapeSelection: true)
+    }
+
+    private func presentFindPanel(selection: String?, escapeSelection: Bool = false) {
         if isPrettifyPreviewActive { endPrettifyPreview(focusEditor: false) }
         guard !isCSVInMemoryPresentation else {
             NSSound.beep()
@@ -2480,11 +2661,12 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
             )
             return
         }
-        guard !session.isReadOnly else {
+        guard session.canAccessSource else {
             NSSound.beep()
             parquetTableView.focusTable()
             return
         }
+        if findBar.isHidden { findBar.applyInitialOptions() }
         findBar.presentation = findBarPresentation
         findBar.isHidden = false
         findHeightConstraint.constant = findBar.preferredHeight
@@ -2493,32 +2675,36 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
             context.timingFunction = CAMediaTimingFunction(name: .easeOut)
             view.layoutSubtreeIfNeeded()
         }
-        findBar.focus(selectAll: false)
-        if isCSVViewPresentation, !findBar.query.isEmpty {
+        if let selection, !selection.isEmpty {
+            findBar.query = escapeSelection && findBar.usesRegularExpression
+                ? NSRegularExpression.escapedPattern(for: selection) : selection
+        } else if isCSVViewPresentation, !findBar.query.isEmpty {
             performAutomaticCSVSearch()
+        } else {
+            updateSourceHighlights()
         }
+        findBar.focus(selectAll: selection != nil)
     }
 
     @objc func findNext(_ sender: Any?) {
         if isPrettifyPreviewActive { endPrettifyPreview(focusEditor: false) }
-        guard !session.isReadOnly, !isCSVInMemoryPresentation else { return }
+        guard session.canAccessSource, !isCSVInMemoryPresentation else { return }
         if !findBar.isHidden { findBar.flushPendingQueryChange() }
-        session.findNext(backwards: false, from: searchOriginRange)
+        findBarFindNext(findBar, backwards: false)
     }
 
     @objc func findPrevious(_ sender: Any?) {
         if isPrettifyPreviewActive { endPrettifyPreview(focusEditor: false) }
-        guard !session.isReadOnly, !isCSVInMemoryPresentation else { return }
+        guard session.canAccessSource, !isCSVInMemoryPresentation else { return }
         if !findBar.isHidden { findBar.flushPendingQueryChange() }
-        session.findNext(backwards: true, from: searchOriginRange)
+        findBarFindNext(findBar, backwards: true)
     }
 
     @objc func useSelectionForFind(_ sender: Any?) {
         if isPrettifyPreviewActive { endPrettifyPreview(focusEditor: false) }
-        guard !session.isReadOnly, !isCSVInMemoryPresentation else { return }
+        guard session.canAccessSource, !isCSVInMemoryPresentation else { return }
         guard let selected = editorView.useSelectionForFind(), !selected.isEmpty else { return }
-        showFindPanel(sender)
-        findBar.query = selected
+        presentFindPanel(selection: selected)
     }
 
     @objc func showGoToLine(_ sender: Any?) {
@@ -2558,7 +2744,7 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
     }
 
     @objc func increaseFontSize(_ sender: Any?) {
-        guard !session.isReadOnly else { return }
+        guard session.canAccessSource else { return }
         if isStructuredViewPresentation {
             structureSidebar.changeFullWorkspaceFontSize(by: 1)
         } else if isPrettifyPreviewActive {
@@ -2570,7 +2756,7 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
     }
 
     @objc func decreaseFontSize(_ sender: Any?) {
-        guard !session.isReadOnly else { return }
+        guard session.canAccessSource else { return }
         if isStructuredViewPresentation {
             structureSidebar.changeFullWorkspaceFontSize(by: -1)
         } else if isPrettifyPreviewActive {
@@ -2582,7 +2768,7 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
     }
 
     @objc func resetFontSize(_ sender: Any?) {
-        guard !session.isReadOnly else { return }
+        guard session.canAccessSource else { return }
         if isStructuredViewPresentation {
             structureSidebar.resetFullWorkspaceFontSize()
         } else if isPrettifyPreviewActive {
@@ -2610,7 +2796,7 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
     }
 
     private var findBarPresentation: FindBarPresentation {
-        presentationMode == .edit || isCSVViewPresentation
+        !session.isReadOnly && (presentationMode == .edit || isCSVViewPresentation)
             ? .findAndReplace
             : .findOnly
     }
@@ -2655,6 +2841,42 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
         alert.runModal()
     }
 
+    private func stopSourceHighlights() {
+        guard let search = sourceHighlightSearch else { return }
+        search.cancel()
+        sourceHighlightSearch = nil
+        session.callbacks.searchRangeExposed = nil
+        editorView.setSearchHighlights([])
+    }
+
+    @objc private func searchPreferencesDidChange() {
+        // Keep the active decoration pass when an unrelated default changes.
+        guard LighTxtSettings.shared.search.highlightVisibleMatches != (sourceHighlightSearch != nil) else { return }
+        updateSourceHighlights()
+    }
+
+    private func updateSourceHighlights() {
+        stopSourceHighlights()
+        guard LighTxtSettings.shared.search.highlightVisibleMatches,
+              !findBar.isHidden, findHeightConstraint.constant > 0,
+              presentationMode == .edit, !isPrettifyPreviewActive,
+              !session.searchQuery.isEmpty, findBar.query == session.searchQuery else { return }
+        let pattern: SearchPattern = session.searchUsesRegularExpression
+            ? .regularExpression(session.searchQuery) : .literal(session.searchQuery)
+        let options = SearchOptions(
+            caseSensitive: session.searchIsCaseSensitive,
+            matchesWholeWords: session.searchMatchesWholeWords
+        )
+        let search = DocumentSearchController { [unowned session] in session.engine }
+        sourceHighlightSearch = search
+        session.callbacks.searchRangeExposed = { [weak editorView] visible in
+            search.findVisible(pattern: pattern, in: visible, options: options) { [weak editorView] ranges in
+                editorView?.setSearchHighlights(ranges)
+            }
+        }
+        session.callbacks.searchRangeExposed?(editorView.visibleGlobalByteRange)
+    }
+
     func findBar(
         _ findBar: FindBarView,
         queryDidChange query: String,
@@ -2668,6 +2890,7 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
             caseSensitive: caseSensitive,
             wholeWords: wholeWords
         )
+        updateSourceHighlights()
         guard !query.isEmpty else {
             findBar.setStatus("Search this document")
             return
@@ -2680,6 +2903,7 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
     }
 
     func findBarSearchWillChange(_ findBar: FindBarView) {
+        stopSourceHighlights()
         let wasShowingSearchResults = sidebarShowsSearchResults
         searchPreviewGeneration &+= 1
         searchPreviewCancellation?.cancel()
@@ -2716,15 +2940,18 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
     }
 
     func findBarFindNext(_ findBar: FindBarView, backwards: Bool) {
+        findBar.recordQuery()
         session.findNext(backwards: backwards, from: searchOriginRange)
     }
 
     func findBarFindAll(_ findBar: FindBarView) {
+        findBar.recordQuery()
         session.findAll()
     }
 
     func findBarReplaceCurrent(_ findBar: FindBarView, replacement: String) {
-        guard presentationMode == .edit || isCSVViewPresentation else {
+        findBar.recordQuery()
+        guard findBarPresentation == .findAndReplace else {
             NSSound.beep()
             return
         }
@@ -2782,7 +3009,8 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
     }
 
     func findBarReplaceAll(_ findBar: FindBarView, replacement: String) {
-        guard presentationMode == .edit || isCSVViewPresentation else {
+        findBar.recordQuery()
+        guard findBarPresentation == .findAndReplace else {
             NSSound.beep()
             return
         }
@@ -2808,6 +3036,7 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
     }
 
     func findBarDidRequestClose(_ findBar: FindBarView) {
+        stopSourceHighlights()
         let wasShowingSearchResults = sidebarShowsSearchResults
         searchPreviewGeneration &+= 1
         searchPreviewCancellation?.cancel()
@@ -3161,6 +3390,10 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
             continuation: continuation,
             final: batch.page.nextCursor == nil
         )
+        if pendingTreeAnchor != nil {
+            restoreTreeAnchor(in: pageNodes, parent: parent, parentIdentifier: parentIdentifier,
+                              hasMore: continuation != nil)
+        }
         let loaded = batch.page.firstChildOrdinal + Int64(batch.page.nodes.count)
         let total = parent.childCount ?? loaded
         if index.isJSONLines, parent.kind == .document {
@@ -3177,6 +3410,32 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
                 : "Loaded \(loaded.formatted()) of \(total.formatted()) children",
             busy: false
         )
+    }
+
+    private func restoreTreeAnchor(
+        in page: [StructureSidebarNode],
+        parent: JSONStructureNode,
+        parentIdentifier: String,
+        hasMore: Bool
+    ) {
+        guard var anchor = pendingTreeAnchor, parent.byteRange.contains(anchor.byte) else { return }
+        pendingTreeAnchor = nil
+        anchor.remainingPages -= 1
+        if let target = page.first(where: {
+            $0.range.lowerBound == anchor.byte || $0.range.contains(anchor.byte)
+        }) {
+            let descend = target.range.lowerBound != anchor.byte && target.isExpandable
+                && anchor.remainingPages > 0
+            if descend { pendingTreeAnchor = anchor }
+            structureSidebar.restoreTreePosition(at: target, expand: descend)
+        } else if hasMore, let last = page.last, last.range.upperBound <= anchor.byte {
+            if anchor.remainingPages > 0 {
+                pendingTreeAnchor = anchor
+                requestJSONChildren(forParentIdentifier: parentIdentifier)
+            } else {
+                structureSidebar.restoreTreePosition(at: last, expand: false)
+            }
+        }
     }
 
     private func jsonSidebarIdentifier(
@@ -3217,7 +3476,7 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
         window.beginSheet(panel) { [weak self] _ in
             guard let self, let range = panel.sourceRange, self.presentationMode == .view,
                   self.jsonStructureController.index === index, index.isOpen,
-                  !self.session.isReadOnly else { return }
+                  self.session.canAccessSource else { return }
             self.pendingEditRevealRange = range
             self.setPresentationMode(.edit, notifyIntegration: true)
         }
@@ -3580,7 +3839,7 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
         let fileType = session.syntaxFileType
         guard presentationMode == .edit,
               fileType == .json || fileType == .yaml,
-              !session.isReadOnly else {
+              session.canAccessSource else {
             header.setPrettifyOn(false)
             NSSound.beep()
             return
@@ -3636,12 +3895,18 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
                     return
                 }
                 self.prettifiedViewportView.show(result, fileType: self.session.syntaxFileType)
+                if let y = self.pendingPrettifiedY {
+                    self.pendingPrettifiedY = nil
+                    self.prettifiedViewportView.verticalScrollPosition = y
+                }
                 self.statusBar.setState(result.status, busy: false, isError: !result.didPrettify)
             }
         }
     }
 
     private func endPrettifyPreview(focusEditor: Bool) {
+        waitingToPrettify = false
+        pendingPrettifiedY = nil
         prettifyGeneration &+= 1
         prettifyCancellation?.cancel()
         prettifyCancellation = nil
@@ -3879,7 +4144,7 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
         case #selector(undoDocumentEdit(_:)): session.canUndo
         case #selector(redoDocumentEdit(_:)): session.canRedo
         case #selector(findNext(_:)), #selector(findPrevious(_:)):
-            !session.isReadOnly
+            session.canAccessSource
                 && !isCSVInMemoryPresentation
                 && !session.searchQuery.isEmpty
         case #selector(toggleStructure(_:)): canToggleStructure
@@ -3891,12 +4156,16 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
         _ requestedMode: DocumentPresentationMode,
         notifyIntegration: Bool
     ) {
+        if notifyIntegration {
+            waitingToPrettify = false
+            pendingTreeAnchor = nil
+        }
         let mode: DocumentPresentationMode = Self.prefersViewMode(for: session.syntaxFileType)
             ? requestedMode : .edit
         if isPrettifyPreviewActive, mode != .edit {
             endPrettifyPreview(focusEditor: false)
         }
-        if session.isReadOnly, mode == .edit {
+        if !session.canAccessSource, mode == .edit {
             header.presentationMode = .view
             NSSound.beep()
             return
@@ -4014,6 +4283,7 @@ final class LighTxtEditorViewController: NSViewController, FindBarViewDelegate, 
                 performAutomaticCSVSearch()
             }
         }
+        updateSourceHighlights()
         refreshChrome()
         persistRecoveryMetadata()
         if notifyIntegration { presentationModeDidChange?(mode) }

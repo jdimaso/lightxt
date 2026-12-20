@@ -6,66 +6,25 @@ enum LighTxtTheme {
     static let titleFont = NSFont.systemFont(ofSize: 13, weight: .semibold)
     static let detailFont = NSFont.systemFont(ofSize: 11, weight: .regular)
 
-    static let windowBackground = dynamic(
-        light: NSColor(calibratedRed: 0.973, green: 0.986, blue: 0.987, alpha: 1),
-        dark: NSColor(calibratedRed: 0.071, green: 0.086, blue: 0.093, alpha: 1)
-    )
-    static let editorBackground = dynamic(
-        light: NSColor(calibratedRed: 0.993, green: 0.997, blue: 0.997, alpha: 1),
-        dark: NSColor(calibratedRed: 0.054, green: 0.064, blue: 0.071, alpha: 1)
-    )
-    static let structureCanvas = dynamic(
-        light: .white,
-        dark: NSColor(srgbRed: 0.075, green: 0.075, blue: 0.075, alpha: 1)
-    )
-    static let structureKey = NSColor(name: nil) { appearance in
-        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+    static let windowBackground = ThemeCatalog.adaptive(\.windowBackground)
+    static let editorBackground = ThemeCatalog.adaptive(\.editorBackground)
+    static let structureCanvas = ThemeCatalog.adaptive(\.structureCanvas)
+    static let chromeBackground = ThemeCatalog.adaptive(\.chromeBackground)
+    static let gutterBackground = ThemeCatalog.adaptive(\.gutterBackground)
+    static let separator = ThemeCatalog.adaptive(\.separator)
+    static let primaryText = ThemeCatalog.adaptive(\.primaryText)
+    static let secondaryText = ThemeCatalog.adaptive(\.secondaryText)
+    static let accent = ThemeCatalog.adaptive(\.accent)
+    static let selection = ThemeCatalog.adaptive(\.selection)
+    static let match = ThemeCatalog.adaptive(\.match)
+    static let currentLine = ThemeCatalog.adaptive(\.currentLine)
+    static let error = ThemeCatalog.adaptive(\.error)
+    static let structureKey = ThemeCatalog.adaptive { palette in
         if NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast {
-            return isDark ? .white : .black
+            return palette.isDark ? .white : .black
         }
-        let component: CGFloat = isDark ? 0.733 : 0.376
-        return NSColor(srgbRed: component, green: component, blue: component, alpha: 1)
+        return palette.structureKey
     }
-    static let chromeBackground = dynamic(
-        light: NSColor(calibratedRed: 0.949, green: 0.978, blue: 0.979, alpha: 0.96),
-        dark: NSColor(calibratedRed: 0.085, green: 0.112, blue: 0.119, alpha: 0.96)
-    )
-    static let gutterBackground = dynamic(
-        light: NSColor(calibratedRed: 0.966, green: 0.984, blue: 0.984, alpha: 1),
-        dark: NSColor(calibratedRed: 0.065, green: 0.081, blue: 0.087, alpha: 1)
-    )
-    static let separator = dynamic(
-        light: NSColor(calibratedRed: 0.81, green: 0.89, blue: 0.89, alpha: 0.7),
-        dark: NSColor(calibratedRed: 0.19, green: 0.29, blue: 0.30, alpha: 0.75)
-    )
-    static let primaryText = dynamic(
-        light: NSColor(calibratedWhite: 0.16, alpha: 1),
-        dark: NSColor(calibratedWhite: 0.88, alpha: 1)
-    )
-    static let secondaryText = dynamic(
-        light: NSColor(calibratedRed: 0.35, green: 0.44, blue: 0.46, alpha: 1),
-        dark: NSColor(calibratedRed: 0.58, green: 0.68, blue: 0.69, alpha: 1)
-    )
-    static let accent = dynamic(
-        light: NSColor(calibratedRed: 0.06, green: 0.48, blue: 0.51, alpha: 1),
-        dark: NSColor(calibratedRed: 0.28, green: 0.75, blue: 0.72, alpha: 1)
-    )
-    static let selection = dynamic(
-        light: NSColor(calibratedRed: 0.55, green: 0.84, blue: 0.84, alpha: 0.48),
-        dark: NSColor(calibratedRed: 0.13, green: 0.47, blue: 0.48, alpha: 0.68)
-    )
-    static let match = dynamic(
-        light: NSColor(calibratedRed: 0.72, green: 0.92, blue: 0.78, alpha: 0.72),
-        dark: NSColor(calibratedRed: 0.19, green: 0.48, blue: 0.35, alpha: 0.82)
-    )
-    static let currentLine = dynamic(
-        light: NSColor(calibratedRed: 0.89, green: 0.96, blue: 0.96, alpha: 0.65),
-        dark: NSColor(calibratedRed: 0.10, green: 0.17, blue: 0.18, alpha: 0.82)
-    )
-    static let error = dynamic(
-        light: NSColor(calibratedRed: 0.76, green: 0.22, blue: 0.27, alpha: 1),
-        dark: NSColor(calibratedRed: 1.0, green: 0.42, blue: 0.45, alpha: 1)
-    )
 
     /// Converts an adaptive color into a concrete color using the appearance
     /// of the view that will draw it. This is required before bridging to
@@ -78,13 +37,6 @@ enum LighTxtTheme {
         }
         return result
     }
-
-    private static func dynamic(light: NSColor, dark: NSColor) -> NSColor {
-        NSColor(name: nil) { appearance in
-            let match = appearance.bestMatch(from: [.darkAqua, .aqua])
-            return match == .darkAqua ? dark : light
-        }
-    }
 }
 
 final class QuietButton: NSButton {
@@ -96,6 +48,9 @@ final class QuietButton: NSButton {
         action: Selector?
     ) {
         super.init(frame: .zero)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(applyResolvedAppearance), name: .lighTxtThemeDidChange, object: nil
+        )
         self.title = title
         self.target = target
         self.action = action
@@ -125,7 +80,7 @@ final class QuietButton: NSButton {
         applyResolvedAppearance()
     }
 
-    private func applyResolvedAppearance() {
+    @objc private func applyResolvedAppearance() {
         contentTintColor = LighTxtTheme.resolved(
             LighTxtTheme.secondaryText,
             for: effectiveAppearance

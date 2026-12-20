@@ -198,15 +198,18 @@ nonisolated struct CSVCellStatistics: Sendable {
     var maximum: Double?
 
     @concurrent static func calculate(columns: [Int], rows: IndexSet, scan: CSVAnalysisScan,
-                          medianMemoryLimit: Int = 65_536, numericColumns: Set<Int>? = nil) async throws -> Self {
+                          medianMemoryLimit: Int = 65_536, numericColumns: Set<Int>? = nil,
+                          includeMedian: Bool = true) async throws -> Self {
         // Each scan owns one serial accumulator, including when the producer uses a worker queue.
         final class Accumulator: @unchecked Sendable {
             var result = CSVCellStatistics()
             var numbers = NumericSummary()
-            let median: SelectionMedian
-            init(_ limit: Int) { median = SelectionMedian(memoryLimit: limit) }
+            let median: SelectionMedian?
+            init(_ limit: Int, includeMedian: Bool) {
+                median = includeMedian ? SelectionMedian(memoryLimit: limit) : nil
+            }
         }
-        let state = Accumulator(medianMemoryLimit)
+        let state = Accumulator(medianMemoryLimit, includeMedian: includeMedian)
         try await scan(columns, rows) { values in
             try Task.checkCancellation()
             for (offset, value) in values.enumerated() {
@@ -214,7 +217,7 @@ nonisolated struct CSVCellStatistics: Sendable {
                 if let value, !value.isEmpty { state.result.filled += 1 }
                 // CSV is untyped. In Parquet a numeric-looking VARCHAR is still text.
                 if let numericColumns, !numericColumns.contains(columns[offset]) { continue }
-                if let n = CSVNumericValue.parse(value) { state.numbers.add(n); try state.median.add(n) }
+                if let n = CSVNumericValue.parse(value) { state.numbers.add(n); try state.median?.add(n) }
             }
         }
         let numbers = state.numbers
@@ -224,7 +227,7 @@ nonisolated struct CSVCellStatistics: Sendable {
             state.result.average = numbers.total.isFinite ? numbers.total / Double(numbers.count) : numbers.mean
             state.result.minimum = numbers.minimum
             state.result.maximum = numbers.maximum
-            state.result.median = try state.median.middle(count: numbers.count)
+            state.result.median = try state.median?.middle(count: numbers.count)
         }
         return state.result
     }

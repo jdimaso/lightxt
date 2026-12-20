@@ -21,7 +21,8 @@ final class MarkdownPreviewView: NSView, NSTextViewDelegate {
     weak var editorDelegate: VirtualTextEditorDelegate? {
         didSet {
             if oldValue !== editorDelegate {
-                currentSourceOffset = 0
+                currentSourceOffset = max(0, min(initialSourceOffset, editorDelegate?.editorDocumentByteCount ?? 0))
+                initialSourceOffset = 0
                 reloadDocument()
             }
         }
@@ -43,7 +44,8 @@ final class MarkdownPreviewView: NSView, NSTextViewDelegate {
     private var renderCancellation: CancellationToken?
     private var sourceLineStartOffsets: [Int64] = []
     private var renderedSourceLineUTF16Starts: [Int] = []
-    private var currentSourceOffset: Int64 = 0
+    var initialSourceOffset: Int64 = 0
+    private(set) var currentSourceOffset: Int64 = 0
     private var isSynchronizingTextGeometry = false
     private var lastGeometryWidth: CGFloat = 0
 
@@ -63,6 +65,9 @@ final class MarkdownPreviewView: NSView, NSTextViewDelegate {
         super.init(frame: frameRect)
         configureTextView()
         configureLayout()
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(refreshTheme), name: .lighTxtThemeDidChange, object: nil
+        )
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(clipBoundsChanged(_:)),
@@ -118,6 +123,10 @@ final class MarkdownPreviewView: NSView, NSTextViewDelegate {
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
+        refreshTheme()
+    }
+
+    @objc private func refreshTheme() {
         applyAppearance()
         if isActive { reloadDocument() }
     }

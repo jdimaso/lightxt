@@ -49,6 +49,7 @@ struct CSVSessionMutationRuntimeQA {
             throw QAError.failed("Session QA requires an isolated recovery store")
         }
         let store = RecoveryStore(rootURL: recoveryRoot)
+        try proveReadOnlyDefault(in: directory, store: store)
         try proveFirstEditRecovery(file: nil, store: store)
         try proveFirstEditRecovery(file: directory.appendingPathComponent("saved.txt"), store: store)
         try proveRecoveryLimits(store: store)
@@ -64,11 +65,90 @@ struct CSVSessionMutationRuntimeQA {
         try proveCloseDropsLateCompletion(in: directory)
 
         print(
-            "CSV session mutation QA passed: dirty-at-start; edits/navigation/undo blocked; "
+            "CSV session mutation QA passed: read-only protections and recovery after unlock; dirty-at-start; edits/navigation/undo blocked; "
                 + "cancel and stale snapshot publish nothing; success is one undo/redo step "
                 + "with one final document event; close drops late completion; "
                 + "first edits, caret, viewport and subsequent replacements survive recovery"
         )
+    }
+
+    private static func proveReadOnlyDefault(in directory: URL, store: RecoveryStore) throws {
+        let settings = LighTxtSettings.shared
+        let original = settings.files.readOnly
+        defer { settings.files.readOnly = original }
+        settings.files.readOnly = true
+        let url = directory.appendingPathComponent("locked.csv")
+        let data = Data("id,name\n1,A\n".utf8)
+        try data.write(to: url)
+        let session = try LighTxtDocumentSession(opening: url)
+        defer { session.prepareForClose() }
+        let untitled = LighTxtDocumentSession(memoryOnlyEmptyDocument: ())
+        defer { untitled.prepareForClose() }
+        let binaryURL = directory.appendingPathComponent("binary.parquet")
+        try Data("PAR1".utf8).write(to: binaryURL)
+        let binary = try LighTxtDocumentSession(opening: binaryURL)
+        defer { binary.prepareForClose() }
+        binary.setUserReadOnly(false)
+        let largeURL = directory.appendingPathComponent("validated.txt")
+        try Data(repeating: 65, count: SampledDocumentDetector.maximumSampleByteCount + 1).write(to: largeURL)
+        let validating = try LighTxtDocumentSession(opening: largeURL)
+        defer { validating.prepareForClose() }
+        try wait(until: { !validating.isSourceEncodingValidationPending }, failure: "UTF-8 validation stalled")
+        guard validating.canAccessSource, validating.isUserReadOnly, !validating.editorAllowsTextMutation else {
+            throw QAError.failed("Completed UTF-8 validation dropped a voluntary lock")
+        }
+        let convertedURL = directory.appendingPathComponent("converted.txt")
+        try Data([0xff, 0xfe, 0x41, 0x00]).write(to: convertedURL)
+        let converted = try LighTxtDocumentSession(opening: convertedURL)
+        defer { converted.prepareForClose() }
+        guard converted.needsSaveAsDestination, !converted.isReadOnly else {
+            throw QAError.failed("Read-Only blocked Save As for a converted working copy")
+        }
+        settings.files.readOnly = false
+        guard session.isReadOnly, session.canAccessSource, !session.editorAllowsTextMutation,
+              !untitled.isReadOnly, binary.isReadOnly, !binary.canAccessSource,
+              !binary.canChangeReadOnly else {
+            throw QAError.failed("Read-Only affected another document or allowed a binary unlock")
+        }
+        let snapshot = try session.editorSnapshot()
+        let edit = ByteEdit(byteRange: 10..<11, replacement: Data("B".utf8))
+        do {
+            try session.editorReplaceBytes(in: edit.byteRange, with: edit.replacement)
+            throw QAError.failed("Read-only text accepted an edit")
+        } catch LighTxtSessionError.editingLocked {}
+        do {
+            _ = try session.replaceCurrent(with: "B")
+            throw QAError.failed("Read-only text allowed Replace Current")
+        } catch LighTxtSessionError.editingLocked {}
+        var blocked = 0
+        func check<T>(_ result: Result<T, Error>) {
+            if case .failure(LighTxtSessionError.editingLocked) = result { blocked += 1 }
+        }
+        session.replaceAll(with: "B", completion: check)
+        session.editorApplyCSVRowEdits([edit], replacing: snapshot, completion: check)
+        session.editorApplyCSVColumnMutation(.delete(column: 1), snapshot: snapshot,
+            index: try CSVRowIndex(snapshot: snapshot), progress: { _ in }, completion: check)
+        guard blocked == 3, !session.isEdited, !session.isBulkEditing,
+              try session.editorSnapshot().materializedData() == data else {
+            throw QAError.failed("Read-only mode allowed bulk mutation")
+        }
+        session.setUserReadOnly(false)
+        try session.editorReplaceBytes(in: edit.byteRange, with: edit.replacement)
+        session.setUserReadOnly(true)
+        session.qaFlushRecovery()
+        guard !session.isReadOnly, session.isEdited, try store.recoveryCandidates().count == 1,
+              session.undo(), !session.isEdited, session.canRedo else {
+            throw QAError.failed("Unlock did not restore editing, recovery and undo")
+        }
+        session.setUserReadOnly(true)
+        guard session.isReadOnly, !session.canRedo, !session.redo(), !session.undo() else {
+            throw QAError.failed("Read-only mode allowed a history mutation")
+        }
+        session.setUserReadOnly(false)
+        guard session.redo(), try text(of: session.engine) == "id,name\n1,B\n",
+              try Data(contentsOf: url) == data else {
+            throw QAError.failed("Locking dropped redo history or modified the original file")
+        }
     }
 
     private static func proveFirstEditRecovery(file: URL?, store: RecoveryStore) throws {

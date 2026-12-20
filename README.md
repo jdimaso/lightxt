@@ -28,6 +28,16 @@ LighTxt is a native macOS text viewer and editor built for files that ordinary e
 - Sparse line indexing and direct byte-position navigation with 64-bit offsets
 - Native light/dark appearance, keyboard shortcuts, menus, line numbers, multi-select Open, optional document tabs, visit history, and Reopen Last Task; inactive large documents shed rebuildable resident state automatically
 
+## Settings
+
+Open **LighTxt → Settings…** with **⌘,**. **Restore Defaults…** resets the selected section only.
+
+- **Appearance** — Hover over any of the 16 presets to preview JSON, SQL, Markdown or a table. The preview uses a small sample, so browsing themes never reads the open file. Click to choose a preset. In **System** mode, choose one light and one dark theme and LighTxt follows macOS. **Syntax Colors…** saves overrides for the selected preset. You can also set the source font, size, line spacing and interface density.
+- **Editor** — Adjust wrapping, line numbers, current-line highlighting, matching brackets, whitespace marks, tab width, spaces and automatic indentation. Bracket matching stays within the loaded syntax window. Very long lines retain the bounded, wrapped view even when ordinary wrapping is off.
+- **Files & Opening** — Choose tabs or windows, launch behavior, the starting view for each format, where logs open, automatic reload for clean files and read-only opening. **File → Read-Only** toggles the lock for a clean, editable file. Parquet stays read-only. Optional position memory stores offsets for up to 100 files under hashed paths and clears them when disabled. A deep JSON tree may resume at a nearby ancestor to limit page loads.
+- **Tables & Data** — Set row density, striping, column widths, CSV header handling, copying with headers, empty-value labels and selection statistics. Freeze the first column in CSV and Parquet when space permits. Automatic column sizing samples up to 24 loaded values per column. Header preferences apply the next time a file opens.
+- **Search** — Choose whether **⌘F** uses selected text, set case sensitivity, remember search options, wrap around and highlight visible Source matches. Recent searches are off by default. Enabling history saves up to eight submitted queries locally. Turning it off clears the list.
+
 ## Analyze CSV and Parquet files
 
 In Table view, click a data cell or drag across a rectangle. Shift-click or Shift-arrow extends the selection. Click a row number to select the whole row, Shift-click for consecutive rows, or Command-click for separate rows. Command-A selects the whole displayed table. The footer shows selected cells, filled cells, numeric values, sum, average, median, minimum, and maximum. It follows the displayed sort, filters, and column order. For CSV, dollar amounts such as `$7,558.33` and accounting negatives such as `($205.02)` are numeric in selections and PivotViz. Numeric calculations ignore empty cells, text, and non-finite values. Large selections use a private temporary database for the exact median.

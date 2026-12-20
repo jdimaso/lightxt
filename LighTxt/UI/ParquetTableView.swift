@@ -20,7 +20,7 @@ final class ParquetTableView: NSView, NSTableViewDataSource, NSTableViewDelegate
     private static let maximumCachedPages = 4
     private static let maximumExpandedCells = 16
     private static let maximumStructuredDetailRequests = 2
-    private static let collapsedRowHeight: CGFloat = 28
+    private var preferences = LighTxtSettings.shared.tables
     private static let loadingExpandedRowHeight: CGFloat = 72
     private static let maximumExpandedRowHeight: CGFloat = 360
     private static let maximumPrettyCharacters = 65_536
@@ -159,6 +159,10 @@ final class ParquetTableView: NSView, NSTableViewDataSource, NSTableViewDelegate
         configureAnalysis()
         configureLayout()
         applyAppearance()
+        NotificationCenter.default.addObserver(self, selector: #selector(preferencesChanged),
+            name: .lighTxtTablesDidChange, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(refreshTheme),
+            name: .lighTxtThemeDidChange, object: nil)
     }
 
     @available(*, unavailable)
@@ -181,9 +185,27 @@ final class ParquetTableView: NSView, NSTableViewDataSource, NSTableViewDelegate
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
+        refreshTheme()
+    }
+
+    @objc private func refreshTheme() {
         applyAppearance()
-        tableView.reloadData()
-        publishPosition()
+        tableView.refreshPalette()
+    }
+
+    var firstVisibleRow: Int? { tableView.firstVisibleRow }
+    func restoreVisibleRow(_ row: Int) { tableView.restoreVisibleRow(row) }
+
+    @objc private func preferencesChanged() {
+        let old = preferences
+        preferences = LighTxtSettings.shared.tables
+        if old.columnWidth != preferences.columnWidth || old.autoSizeColumns != preferences.autoSizeColumns {
+            updateInitialWidths()
+        }
+        tableView.applyPreferences(preferences)
+        if old.distinguishEmptyValues != preferences.distinguishEmptyValues || old.density != preferences.density {
+            tableView.reloadData()
+        }
     }
 
     func load(url: URL) {
@@ -503,12 +525,11 @@ final class ParquetTableView: NSView, NSTableViewDataSource, NSTableViewDelegate
     private func configureTable() {
         tableView.delegate = self
         tableView.dataSource = self
-        tableView.usesAlternatingRowBackgroundColors = true
+        tableView.applyPreferences(preferences)
         tableView.allowsMultipleSelection = true
         tableView.allowsColumnReordering = true
         tableView.allowsColumnResizing = true
         tableView.columnAutoresizingStyle = .noColumnAutoresizing
-        tableView.rowHeight = Self.collapsedRowHeight
         tableView.intercellSpacing = NSSize(width: 1, height: 1)
         tableView.gridStyleMask = [.solidVerticalGridLineMask, .solidHorizontalGridLineMask]
 
@@ -701,7 +722,7 @@ final class ParquetTableView: NSView, NSTableViewDataSource, NSTableViewDelegate
         scrollView.drawsBackground = true
         scrollView.backgroundColor = background
         tableView.backgroundColor = background
-        tableView.gridColor = LighTxtTheme.resolved(LighTxtTheme.separator, for: appearance)
+        tableView.gridColor = LighTxtTheme.separator
         tableView.headerView?.needsDisplay = true
     }
 
@@ -780,10 +801,9 @@ final class ParquetTableView: NSView, NSTableViewDataSource, NSTableViewDelegate
                 key: tableColumn.identifier.rawValue,
                 ascending: true
             )
-            let contentMinimum: CGFloat = column.isStructured ? 240 : 120
-            tableColumn.width = widths[column.index] ?? min(320, max(contentMinimum, CGFloat(column.name.count * 8 + 44)))
             tableColumn.minWidth = 72
             tableColumn.maxWidth = 800
+            tableColumn.width = widths[column.index] ?? suggestedWidth(column)
             tableColumn.resizingMask = .userResizingMask
             tableView.addTableColumn(tableColumn)
         }
@@ -793,6 +813,29 @@ final class ParquetTableView: NSView, NSTableViewDataSource, NSTableViewDelegate
             tableView.sortDescriptors = []
         }
         materializeHeaderFilterControls()
+    }
+
+    private func suggestedWidth(_ column: ParquetColumn) -> CGFloat {
+        let contentMinimum: CGFloat = column.isStructured ? 240 : 120
+        return preferences.initialWidth(
+            defaultWidth: min(320, max(contentMinimum, CGFloat(column.name.prefix(40).count * 8 + 44))),
+            title: column.name, font: .monospacedSystemFont(ofSize: 12, weight: .regular),
+            minimum: column.isStructured ? 240 : 90
+        ) {
+            guard let offset = cellOffsets[column.index],
+                  let page = cachedPages[0] ?? cachedPages.values.first else { return [] }
+            return page.rows.prefix(24).compactMap { row in
+                row.indices.contains(offset) ? row[offset].value : nil
+            }
+        }
+    }
+
+    private func updateInitialWidths() {
+        guard let metadata else { return }
+        for item in tableView.tableColumns {
+            guard let index = dataColumn(item), metadata.allColumns.indices.contains(index) else { continue }
+            item.width = suggestedWidth(metadata.allColumns[index])
+        }
     }
 
     private func removeDataColumns() {
@@ -805,10 +848,10 @@ final class ParquetTableView: NSView, NSTableViewDataSource, NSTableViewDelegate
 
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
         guard let ordinal = cachedSourceRowOrdinal(row: row) else {
-            return Self.collapsedRowHeight
+            return preferences.density.rowHeight()
         }
         let keys = expandedCells.filter { $0.sourceRowOrdinal == ordinal }
-        guard !keys.isEmpty else { return Self.collapsedRowHeight }
+        guard !keys.isEmpty else { return preferences.density.rowHeight() }
         let lineCount = keys.compactMap { structuredPresentations[$0]?.lineCount }.max() ?? 3
         return min(
             Self.maximumExpandedRowHeight,
@@ -834,7 +877,7 @@ final class ParquetTableView: NSView, NSTableViewDataSource, NSTableViewDelegate
             let field = reusableLabel(identifier: "parquet-row")
             field.stringValue = Int64(row + 1).formatted()
             field.alignment = .right
-            field.textColor = .secondaryLabelColor
+            field.textColor = LighTxtTheme.secondaryText
             return field
         }
         guard let column = dataColumn(tableColumn) else { return nil }
@@ -878,7 +921,7 @@ final class ParquetTableView: NSView, NSTableViewDataSource, NSTableViewDelegate
         }
         let field = reusableLabel(identifier: "parquet-value")
         field.alignment = .left
-        field.textColor = .labelColor
+        field.textColor = LighTxtTheme.primaryText
         field.stringValue = ""
         field.placeholderString = "Loading…"
         field.toolTip = nil
@@ -887,9 +930,13 @@ final class ParquetTableView: NSView, NSTableViewDataSource, NSTableViewDelegate
             if let value = cell.value {
                 field.stringValue = value
                 field.toolTip = cell.isTruncated ? "Value shortened in the table. Choose Inspect Value to read a longer preview." : value
+                if preferences.distinguishEmptyValues && value.isEmpty && !cell.isTruncated {
+                    field.placeholderString = "Empty"
+                    field.toolTip = "Empty string"
+                }
             } else {
-                field.stringValue = "NULL"
-                field.textColor = .tertiaryLabelColor
+                field.stringValue = preferences.distinguishEmptyValues ? "∅ NULL" : "NULL"
+                field.textColor = LighTxtTheme.secondaryText
                 field.font = .monospacedSystemFont(ofSize: 12, weight: .regular).italic()
                 field.toolTip = "Parquet NULL"
             }
@@ -958,7 +1005,7 @@ final class ParquetTableView: NSView, NSTableViewDataSource, NSTableViewDelegate
     private func reusableLabel(identifier: String) -> NSTextField {
         let id = NSUserInterfaceItemIdentifier(identifier)
         let field = (tableView.makeView(withIdentifier: id, owner: self) as? NSTextField)
-            ?? NSTextField(labelWithString: "")
+            ?? ParquetValueField(labelWithString: "")
         field.identifier = id
         field.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
         field.lineBreakMode = .byTruncatingTail
@@ -1046,6 +1093,9 @@ final class ParquetTableView: NSView, NSTableViewDataSource, NSTableViewDelegate
                 let rowCountChanged = self.totalRowCount != page.totalRowCount
                 self.totalRowCount = page.totalRowCount
                 self.cache(page)
+                if !self.hasPublishedPage, self.preferences.autoSizeColumns {
+                    self.updateInitialWidths()
+                }
                 self.hasPublishedPage = true
                 if replacingCurrentProjection {
                     self.installColumnProjection(self.requestedColumns)
@@ -1054,6 +1104,7 @@ final class ParquetTableView: NSView, NSTableViewDataSource, NSTableViewDelegate
                     self.publishedSort = self.activeSort
                     self.tableView.deselectAll(nil)
                     self.tableView.reloadData()
+                    self.tableView.applyPendingRow(complete: true)
                     self.publishPosition()
                     self.hideQueryLoadingOverlay()
                 } else {
@@ -2658,7 +2709,7 @@ final class ParquetTableView: NSView, NSTableViewDataSource, NSTableViewDelegate
         let rowContentHeight = (0..<tableView.numberOfRows).reduce(CGFloat.zero) { total, row in
             total + self.tableView(tableView, heightOfRow: row) + tableView.intercellSpacing.height
         }
-        let height = max(scrollView.contentSize.height, max(Self.collapsedRowHeight, rowContentHeight))
+        let height = max(scrollView.contentSize.height, max(preferences.density.rowHeight(), rowContentHeight))
         tableView.frame = NSRect(origin: .zero, size: NSSize(width: width, height: height))
         tableView.reloadData()
         publishPosition()
@@ -2784,7 +2835,22 @@ private final class ParquetReadOnlyTableView: CSVRangeTableView {
 }
 
 @MainActor
-private final class ParquetStructuredCellView: NSTableCellView {
+private final class ParquetValueField: NSTextField, FrozenTableCell {
+    var frozenBackground: NSColor? { didSet { needsDisplay = true } }
+    override func draw(_ dirtyRect: NSRect) {
+        drawFrozenBackground()
+        super.draw(dirtyRect)
+    }
+}
+
+@MainActor
+private final class ParquetStructuredCellView: NSTableCellView, FrozenTableCell {
+    var frozenBackground: NSColor? { didSet { needsDisplay = true } }
+    override func draw(_ dirtyRect: NSRect) {
+        drawFrozenBackground()
+        super.draw(dirtyRect)
+    }
+
     private let disclosureButton = NSButton()
     private let valueField = NSTextField(labelWithString: "")
     private var onToggle: (() -> Void)?
@@ -2836,7 +2902,7 @@ private final class ParquetStructuredCellView: NSTableCellView {
         valueField.stringValue = ""
         valueField.placeholderString = "Loading…"
         valueField.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
-        valueField.textColor = .secondaryLabelColor
+        valueField.textColor = LighTxtTheme.secondaryText
         valueField.maximumNumberOfLines = 1
         valueField.lineBreakMode = .byTruncatingTail
         valueField.toolTip = nil
@@ -2859,7 +2925,7 @@ private final class ParquetStructuredCellView: NSTableCellView {
     ) {
         valueField.placeholderString = nil
         valueField.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
-        valueField.textColor = .labelColor
+        valueField.textColor = LighTxtTheme.primaryText
         valueField.lineBreakMode = .byTruncatingTail
         valueField.maximumNumberOfLines = expanded ? 0 : 1
 
@@ -2871,9 +2937,9 @@ private final class ParquetStructuredCellView: NSTableCellView {
             disclosureButton.toolTip = nil
             disclosureButton.setAccessibilityLabel("No structured value in \(columnTitle), row \(row + 1)")
             disclosureButton.setAccessibilityHelp(nil)
-            valueField.stringValue = "NULL"
+            valueField.stringValue = LighTxtSettings.shared.tables.distinguishEmptyValues ? "∅ NULL" : "NULL"
             valueField.font = .monospacedSystemFont(ofSize: 12, weight: .regular).italic()
-            valueField.textColor = .tertiaryLabelColor
+            valueField.textColor = LighTxtTheme.secondaryText
             valueField.toolTip = "Parquet NULL"
             valueField.setAccessibilityLabel("\(columnTitle), row \(row + 1): NULL")
             setAccessibilityLabel("\(columnTitle), row \(row + 1): NULL")
@@ -2904,7 +2970,7 @@ private final class ParquetStructuredCellView: NSTableCellView {
                 valueField.stringValue = isLoadingDetail
                     ? "Loading structured value…"
                     : "Structured value unavailable"
-                valueField.textColor = .secondaryLabelColor
+                valueField.textColor = LighTxtTheme.secondaryText
             }
             var tooltip = expandedText ?? detailError ?? "Loading structured value…"
             if expandedSourceWasTruncated { tooltip += "\nSource detail was shortened." }

@@ -122,6 +122,7 @@ struct CSVTableRuntimeQA {
         fixtureView.layoutSubtreeIfNeeded()
         fixtureTable.headerView?.layoutSubtreeIfNeeded()
         try assertComfortScrollers(fixtureScrollView, label: "CSV table")
+        try checkTablePreferences(in: outputDirectory)
         try checkExportAndProjectionIntegrity(in: outputDirectory)
         try checkCellAnalysis(in: outputDirectory)
         fixtureWindow.makeKeyAndOrderFront(nil)
@@ -280,6 +281,17 @@ struct CSVTableRuntimeQA {
 
         headerWindow.appearance = NSAppearance(named: .darkAqua)
         try settleLayout(window: headerWindow, view: headerView)
+        guard let grid = descendant(of: headerView, as: CSVRangeTableView.self) else {
+            throw QAError.failed("Missing dark table")
+        }
+        for index in 0...1 {
+            let expected = index == 0 ? LighTxtTheme.editorBackground : LighTxtTheme.gutterBackground
+            guard let row = grid.rowView(atRow: index, makeIfNecessary: true),
+                  LighTxtTheme.resolved(row.backgroundColor, for: row.effectiveAppearance)
+                    == LighTxtTheme.resolved(expected, for: row.effectiveAppearance) else {
+                throw QAError.failed("The dark table retained a light row or ignored theme stripes")
+            }
+        }
         for column in 0..<4 {
             try assertHeaderLayout(headerView, column: column, label: "1400pt dark column \(column)")
         }
@@ -1754,6 +1766,95 @@ struct CSVTableRuntimeQA {
         }
         try wait(until: { result != nil }, timeout: 15, failure: "Table operation timed out")
         try result?.get()
+    }
+
+    private static func checkTablePreferences(in directory: URL) throws {
+        let settings = LighTxtSettings.shared
+        let original = settings.tables
+        defer { settings.tables = original }
+        var options = TablePreferences()
+        options.density = .compact
+        options.headerMode = .always
+        options.alternatingRows = false
+        options.freezeFirstColumn = true
+        options.distinguishEmptyValues = true
+        options.columnWidth = 230
+        options.copyWithHeaders = true
+        options.statistics = [.selected, .sum]
+        settings.tables = options
+
+        let url = directory.appendingPathComponent("preferences.csv")
+        let rows = (1...120).map { "\($0),,3,4,5,6,7" }
+        let text = (["1,2,3,4,5,6,7,8"] + rows).joined(separator: "\n") + "\n"
+        try text.write(to: url, atomically: true, encoding: .utf8)
+        let delegate = try QACSVDelegate(url: url)
+        let view = CSVTableView(frame: NSRect(x: 0, y: 0, width: 960, height: 480))
+        let window = makeWindow(containing: view, appearance: .aqua)
+        window.makeKeyAndOrderFront(nil)
+        defer { view.deactivate(); window.close(); withExtendedLifetime(delegate) {} }
+        view.editorDelegate = delegate
+        view.restoreVisibleRow(45)
+        guard let table = descendant(of: view, as: CSVRangeTableView.self),
+              let bar = descendant(of: view, as: CSVAnalysisBar.self) else {
+            throw QAError.failed("Missing preferences test grid")
+        }
+        try wait(until: { view.completedDataRowCount == 120 && table.numberOfRows == 120 },
+                 timeout: 5, failure: "Forced CSV header did not take effect")
+        try settleLayout(window: window, view: view)
+        try wait(until: {
+            (table.view(atColumn: 1, row: 45, makeIfNecessary: true) as? NSTextField)?.stringValue == "46"
+                && (table.view(atColumn: 2, row: 45, makeIfNecessary: true) as? NSTextField)?.placeholderString == "Empty"
+        }, timeout: 5, failure: "Restored CSV page did not finish loading")
+        guard view.firstVisibleRow == 45, table.rowHeight == 22, !table.usesAlternatingRowBackgroundColors,
+              table.tableColumns[1].width == 230 else {
+            throw QAError.failed("Table density, initial width or scroll restore failed: \(String(describing: view.firstVisibleRow))")
+        }
+        view.qaScrollDataColumnToVisible(7)
+        try settleLayout(window: window, view: view)
+        guard let frozen = table.frozenColumn, frozen.index == 1,
+              table.column(at: NSPoint(x: table.visibleRect.minX + 20, y: table.visibleRect.minY + 10)) == 1,
+              view.qaAccessibleFilterButtonColumns.contains(0),
+              let header = table.headerView, abs(header.headerRect(ofColumn: 1).minX - table.visibleRect.minX) < 1,
+              let field = table.view(atColumn: 1, row: 45, makeIfNecessary: false) as? NSTextField,
+              abs(field.frame.minX - table.visibleRect.minX) < 1, field.isEditable, field.stringValue == "46" else {
+            throw QAError.failed("Scrolled CSV data cell, header or hit testing did not stay frozen at the leading edge")
+        }
+        try render(view, to: directory.appendingPathComponent("csv-frozen-column.png"))
+        table.selectCell(.init(row: 45, column: 1), extending: false)
+        table.selectCell(.init(row: 45, column: 2), extending: true)
+        try wait(until: { bar.qaStatistics == "Cells 2   ·   Sum 46" },
+                 timeout: 5, failure: "Selection footer did not honor enabled statistics")
+        try checkAsync {
+            guard try await bar.selectedText() == "1\t2\n46\t",
+                  try await bar.selectedText(includingHeaders: false) == "46\t" else {
+                throw QAError.failed("Default and explicit copy choices did not preserve raw CSV values")
+            }
+        }
+        guard let empty = table.view(atColumn: 2, row: 45, makeIfNecessary: true) as? NSTextField,
+              let missing = table.view(atColumn: 8, row: 45, makeIfNecessary: true) as? NSTextField,
+              empty.stringValue.isEmpty, missing.stringValue.isEmpty,
+              empty.placeholderString == "Empty", missing.placeholderString == "Missing" else {
+            throw QAError.failed("CSV empty and absent values were conflated or edited")
+        }
+        settings.tables.statistics = []
+        guard bar.qaStatistics.isEmpty else { throw QAError.failed("Selection statistics did not hide") }
+        settings.tables.freezeFirstColumn = false
+        settings.tables.autoSizeColumns = true
+        settings.tables.headerMode = .never
+        try settleLayout(window: window, view: view)
+        guard table.frozenColumn == nil, table.tableColumns[1].width < 230, table.numberOfRows == 120,
+              try documentString(delegate.engine) == text else {
+            throw QAError.failed("Live sizing or header preferences reinterpreted an open document")
+        }
+        let secondDelegate = try QACSVDelegate(url: url)
+        view.editorDelegate = secondDelegate
+        try wait(until: { view.completedDataRowCount == 121 },
+                 timeout: 5, failure: "Never use headers was ignored on the next document")
+        view.qaSetFirstRowIsHeader(true)
+        guard view.completedDataRowCount == 120 else {
+            throw QAError.failed("Per-document header override was ignored")
+        }
+        withExtendedLifetime(secondDelegate) {}
     }
 
     private static func checkExportAndProjectionIntegrity(in directory: URL) throws {

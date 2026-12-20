@@ -18,6 +18,9 @@ struct EditorScrollingRuntimeQA {
         try assertDocumentBoundaries()
         try assertVisibleSyntax()
         try assertJSONWebLinks()
+        try assertEditorPreferences()
+        try assertBoundedWrappedNavigation()
+        try assertLargeFileThemeChanges()
         let fixture = URL(fileURLWithPath: CommandLine.arguments[1])
         let capture = URL(fileURLWithPath: CommandLine.arguments[2])
         let source = try Data(contentsOf: fixture)
@@ -178,6 +181,195 @@ struct EditorScrollingRuntimeQA {
                 + "horizontal x retained; native auto-hiding scrollers are +2 pt; "
                 + "light/dark captures rendered"
         )
+    }
+
+    private static func assertEditorPreferences() throws {
+        let settings = LighTxtSettings.shared
+        let previous = settings.editor
+        defer { settings.editor = previous }
+        let firstLine = "  {\"name\": \"🐝 }\", \"values\": [1, 2]}"
+        let sample = firstLine + "\r\n\t" + String(repeating: "another word ", count: 60)
+        let bytes = Data(sample.utf8)
+        let delegate = try QAEditorDelegate(bytes: bytes)
+        delegate.editorSyntaxFileType = .json
+        let editor = VirtualTextEditorView(frame: NSRect(x: 0, y: 0, width: 500, height: 300))
+        editor.editorDelegate = delegate
+        editor.layoutSubtreeIfNeeded()
+        guard let scroll = descendant(of: editor, as: NSScrollView.self),
+              let text = descendant(of: editor, as: NSTextView.self),
+              let layout = text.layoutManager, let storage = text.textStorage else {
+            throw QAError.failed("Missing settings target")
+        }
+        let match = (sample as NSString).range(of: "values")
+        let byte = Int64(firstLine.utf8.count - "values\": [1, 2]}".utf8.count)
+        let caret = Int64(firstLine.utf8.count)
+        editor.scrollTo(byteRange: caret..<caret)
+        editor.setSearchHighlights([byte..<(byte + 6)])
+        var preferences = EditorPreferences()
+        preferences.fontSize = 17
+        preferences.lineSpacing = 4
+        preferences.wordWrap = true
+        preferences.showLineNumbers = false
+        preferences.highlightCurrentLine = true
+        preferences.showInvisibles = true
+        preferences.tabWidth = 3
+        preferences.insertSpaces = true
+        preferences.autoIndent = true
+        preferences.highlightMatchingBrackets = true
+        settings.editor = preferences
+        NotificationCenter.default.post(name: .lighTxtThemeDidChange, object: nil)
+        editor.layoutSubtreeIfNeeded()
+        let deadline = Date().addingTimeInterval(3)
+        while layout.temporaryAttribute(.underlineStyle, atCharacterIndex: 2, effectiveRange: nil) == nil {
+            guard Date() < deadline else { throw QAError.failed("Missing highlight for opening brace") }
+            pumpRunLoop(for: 0.01)
+        }
+        let closing = (firstLine as NSString).length - 1
+        guard layout.temporaryAttribute(.underlineStyle, atCharacterIndex: closing, effectiveRange: nil) != nil,
+              layout.temporaryAttribute(.backgroundColor, atCharacterIndex: match.location, effectiveRange: nil) != nil,
+              layout.temporaryAttribute(.backgroundColor, atCharacterIndex: match.location - 1, effectiveRange: nil) == nil,
+              let style = storage.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle,
+              let font = storage.attribute(.font, at: 0, effectiveRange: nil) as? NSFont,
+              font.pointSize == 17, style.lineSpacing == 4,
+              abs(style.defaultTabInterval - 3 * (" " as NSString).size(withAttributes: [.font: font]).width) < 0.1,
+              !scroll.rulersVisible, !scroll.hasHorizontalScroller, text.textContainer?.widthTracksTextView == true,
+              text.frame.width <= scroll.contentSize.width + 1, editor.selectedGlobalByteRange == caret..<caret,
+              text.string == sample, !delegate.engine.hasUnsavedChanges else {
+            throw QAError.failed("Live layout, bracket matching, search decoration, or byte selection changed")
+        }
+        let output = URL(fileURLWithPath: CommandLine.arguments[2]).deletingLastPathComponent()
+        try captureView(editor, to: output.appendingPathComponent("editor-preferences.png"))
+
+        editor.setSearchHighlights([])
+        guard layout.temporaryAttribute(.backgroundColor, atCharacterIndex: match.location, effectiveRange: nil) == nil else {
+            throw QAError.failed("Clearing search left a temporary background")
+        }
+        text.insertNewline(nil)
+        text.insertTab(nil)
+        let expected = firstLine + "\r\n   " + sample.dropFirst(firstLine.count)
+        let snapshot = try delegate.editorSnapshot()
+        guard text.string == expected, try snapshot.data(in: 0..<snapshot.byteCount) == Data(expected.utf8),
+              delegate.engine.undo(), delegate.engine.undo(),
+              try delegate.editorSnapshot().data(in: 0..<Int64(bytes.count)) == bytes else {
+            throw QAError.failed("Automatic indentation or tab stops did not round-trip CRLF through undo")
+        }
+        editor.reloadPreservingSelection()
+        editor.setTextEditable(false)
+        guard !text.isEditable, text.isSelectable else { throw QAError.failed("Read-only source disabled selection") }
+        editor.setTextEditable(true)
+        settings.editor = EditorPreferences()
+        editor.layoutSubtreeIfNeeded()
+        guard scroll.rulersVisible, scroll.hasHorizontalScroller, text.frame.width > scroll.contentSize.width,
+              text.string == sample, !delegate.engine.hasUnsavedChanges else {
+            throw QAError.failed("Disabling word wrap did not restore geometry")
+        }
+
+        let giant = try QAEditorDelegate(bytes: Data(repeating: 0x61, count: 1 << 20))
+        editor.editorDelegate = giant
+        editor.scrollTo(byteRange: 500_000..<500_000)
+        settings.editor = preferences
+        settings.editor = EditorPreferences()
+        guard text.string.utf8.count <= 8_192, text.textContainer?.widthTracksTextView == true,
+              editor.selectedGlobalByteRange == 500_000..<500_000, !giant.engine.hasUnsavedChanges,
+              editor.purgeRebuildableResidentMemory() else {
+            throw QAError.failed("Appearance settings bypassed long-line safety limits")
+        }
+        settings.editor = preferences
+        guard editor.hasPurgedRebuildableResidentMemory, text.string.isEmpty else {
+            throw QAError.failed("Changing editor settings rematerialized a purged document")
+        }
+        print("Editor preferences QA passed: wrapping, ruler, layout, Unicode search, bracket pairing, CRLF indentation, undo, read-only, long lines, purge.")
+    }
+
+    private static func assertBoundedWrappedNavigation() throws {
+        let settings = LighTxtSettings.shared
+        let previous = settings.editor
+        defer { settings.editor = previous }
+        settings.editor = EditorPreferences()
+        let frame = NSRect(x: 0, y: 0, width: 550, height: 350)
+        let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let editor = VirtualTextEditorView(frame: frame)
+        window.contentView = editor
+        let lines = String(repeating: "é+ data one é+ data two é+\n", count: 140_000)
+        let source = try QAEditorDelegate(bytes: Data(lines.utf8))
+        source.editorSyntaxFileType = .plainText
+        editor.editorDelegate = source
+        editor.layoutSubtreeIfNeeded()
+        let target: Int64 = 3_000_000
+        editor.scrollTo(byteRange: target..<target)
+        pumpRunLoop(for: 0.2)
+        guard editor.selectedGlobalByteRange == target..<target, editor.visibleGlobalByteRange.contains(target) else {
+            throw QAError.failed("Finishing syntax moved a multi-megabyte source jump")
+        }
+        settings.editor.wordWrap = true
+        let dense = try QAEditorDelegate(bytes: Data(String(repeating: "é\r\n", count: 300_000).utf8))
+        dense.editorSyntaxFileType = .plainText
+        editor.editorDelegate = dense
+        editor.scrollTo(byteRange: 800_000..<800_002)
+        editor.layoutSubtreeIfNeeded()
+        pumpRunLoop(for: 0.15)
+        let snapshot = try editor.presentationSnapshot()
+        guard let scroll = descendant(of: editor, as: NSScrollView.self),
+              let text = descendant(of: editor, as: NSTextView.self),
+              let container = text.textContainer,
+              container.containerSize.width + 2 * text.textContainerInset.width
+                <= scroll.contentSize.width - scroll.contentView.contentInsets.left + 0.5,
+              snapshot.data.count <= 32_768 * 4, snapshot.data.count.isMultiple(of: 4),
+              snapshot.data.starts(with: "é\r\n".utf8),
+              editor.selectedGlobalByteRange == 800_000..<800_002, editor.visibleGlobalByteRange.contains(800_000) else {
+            throw QAError.failed("Dense wrapped viewport clipped the ruler, split a record, or lost selection")
+        }
+        text.moveToEndOfDocument(nil)
+        let end = dense.editorDocumentByteCount
+        guard editor.selectedGlobalByteRange == end..<end, editor.visibleGlobalByteRange.upperBound == end else {
+            throw QAError.failed("Dense wrapped source lost true EOF")
+        }
+    }
+
+    /// Use a sparse prefix to exercise real 64-bit file offsets. Theme switches
+    /// must not call loadViewport again or destroy a distant selection.
+    private static func assertLargeFileThemeChanges() throws {
+        let base: Int64 = 24 << 30
+        let bytes = Data(String(repeating: "record with a finite line length and a Unicode value é\n", count: 25_000).utf8)
+        let delegate = try QAEditorDelegate(bytes: bytes, sparsePrefix: base)
+        delegate.editorSyntaxFileType = .plainText
+        let editor = VirtualTextEditorView(frame: NSRect(x: 0, y: 0, width: 980, height: 560))
+        let start = base + Int64(bytes.count / 2)
+        editor.initialSourcePosition = (start, nil)
+        editor.editorDelegate = delegate
+        editor.layoutSubtreeIfNeeded()
+        editor.scrollTo(byteRange: start..<(start + 6))
+        pumpRunLoop(for: 0.15)
+        let previous = editor.viewportRange
+        let reads = delegate.loadedWindows
+        let settings = LighTxtSettings.shared
+        let original = settings.editor
+        defer {
+            ThemeCatalog.install(ThemeSelection())
+            settings.editor = original
+        }
+        guard previous.lowerBound > base, previous.count <= VirtualTextEditorView.maximumViewportBytes,
+              reads == 1 else { throw QAError.failed("Restoring a distant position loaded unnecessary data") }
+        for preset in ThemePreset.light + ThemePreset.dark {
+            var selection = ThemeSelection()
+            if preset.isDark { selection.darkID = preset.id }
+            else { selection.lightID = preset.id }
+            ThemeCatalog.install(selection)
+            editor.appearance = NSAppearance(named: preset.isDark ? .darkAqua : .aqua)
+            NotificationCenter.default.post(name: .lighTxtThemeDidChange, object: nil)
+        }
+        settings.editor.wordWrap.toggle()
+        settings.editor.showInvisibles.toggle()
+        pumpRunLoop(for: 0.2)
+        guard editor.viewportRange == previous, delegate.loadedWindows == reads,
+              editor.selectedGlobalByteRange == start..<(start + 6),
+              editor.visibleGlobalByteRange.contains(start),
+              !delegate.engine.hasUnsavedChanges else {
+            throw QAError.failed("Changing the theme reloaded the 24 GiB file or moved its selection")
+        }
+        print("All 16 themes on sparse 24 GiB source retained the selection and bounded window.")
     }
 
     private static func assertDocumentWideEditing() throws {
@@ -522,9 +714,21 @@ private final class QAEditorDelegate: VirtualTextEditorDelegate {
     var lastSelection: Range<Int64>?
     private let url: URL
 
-    init(bytes: Data) throws {
+    private let sparsePrefix: Int64
+    private(set) var loadedWindows = 0
+
+    init(bytes: Data, sparsePrefix: Int64 = 0) throws {
+        self.sparsePrefix = sparsePrefix
         url = FileManager.default.temporaryDirectory.appendingPathComponent("LighTxt-editor-QA-" + UUID().uuidString)
-        try bytes.write(to: url)
+        if sparsePrefix == 0 {
+            try bytes.write(to: url)
+        } else {
+            try Data().write(to: url)
+            let file = try FileHandle(forWritingTo: url)
+            defer { try? file.close() }
+            try file.seek(toOffset: UInt64(sparsePrefix))
+            try file.write(contentsOf: bytes)
+        }
         engine = try FileBackedPieceTable(opening: url)
     }
 
@@ -539,21 +743,22 @@ private final class QAEditorDelegate: VirtualTextEditorDelegate {
     }
     func editorLineLocation(at byteOffset: Int64) -> EditorLineLocation {
         let upper = max(0, min(byteOffset, engine.byteCount))
-        let bytes = (try? editorReadBytes(in: 0..<upper)) ?? Data()
+        let first = min(upper, sparsePrefix)
+        let bytes = (try? editorReadBytes(in: first..<upper)) ?? Data()
         var line: Int64 = 1
-        var lineStart = 0
+        var lineStart: Int64 = 0
         for (index, byte) in bytes.enumerated() where byte == 0x0A {
             line += 1
-            lineStart = index + 1
+            lineStart = first + Int64(index + 1)
         }
         return EditorLineLocation(
             lineNumber: line,
-            lineStartByteOffset: Int64(lineStart)
+            lineStartByteOffset: lineStart
         )
     }
     func editorDidCommitEdit(replaced range: Range<Int64>, insertedByteCount: Int64) {}
     func editorSelectionDidChange(byteRange: Range<Int64>, line: Int64, column: Int) { lastSelection = byteRange }
-    func editorDidLoadViewport(byteRange: Range<Int64>) {}
+    func editorDidLoadViewport(byteRange: Range<Int64>) { loadedWindows += 1 }
     func editorDidExpose(byteRange: Range<Int64>) {}
     func editorDidDiscoverStructure(
         folds: [SyntaxFoldRange],

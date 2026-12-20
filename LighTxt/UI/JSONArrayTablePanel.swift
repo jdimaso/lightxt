@@ -34,6 +34,7 @@ final class JSONArrayTablePanel: NSPanel, NSTableViewDataSource, NSTableViewDele
     private(set) var sourceRange: Range<Int64>?
 
     private let table = JSONArrayTableView()
+    private var preferences = LighTxtSettings.shared.tables
     private let back = NSButton(title: "Back", target: nil, action: #selector(goBack))
     private let previous = NSButton(title: "Previous", target: nil, action: #selector(goPrevious))
     private let next = NSButton(title: "Next", target: nil, action: #selector(goNext))
@@ -65,9 +66,12 @@ final class JSONArrayTablePanel: NSPanel, NSTableViewDataSource, NSTableViewDele
         controls.spacing = 10
         position.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
-        table.usesAlternatingRowBackgroundColors = true
         table.allowsEmptySelection = false
-        table.rowHeight = 24
+        table.rowHeight = preferences.density.rowHeight(standard: 24)
+        NotificationCenter.default.addObserver(self, selector: #selector(preferencesChanged),
+            name: .lighTxtTablesDidChange, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(refreshTheme),
+            name: .lighTxtThemeDidChange, object: nil)
         table.columnAutoresizingStyle = .noColumnAutoresizing
         table.delegate = self
         table.dataSource = self
@@ -80,6 +84,7 @@ final class JSONArrayTablePanel: NSPanel, NSTableViewDataSource, NSTableViewDele
         scroll.autohidesScrollers = true
         scroll.borderType = .bezelBorder
         scroll.documentView = table
+        refreshTheme()
 
         hint.font = .systemFont(ofSize: 12)
         hint.textColor = .secondaryLabelColor
@@ -102,6 +107,51 @@ final class JSONArrayTablePanel: NSPanel, NSTableViewDataSource, NSTableViewDele
             footer.topAnchor.constraint(equalTo: scroll.bottomAnchor, constant: 10),
             footer.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -14),
         ])
+    }
+
+    @objc private func refreshTheme() {
+        table.backgroundColor = LighTxtTheme.editorBackground
+        table.enclosingScrollView?.backgroundColor = LighTxtTheme.editorBackground
+        table.enumerateAvailableRowViews { row, index in
+            self.updateRowColor(row, index: index)
+            for cell in row.subviews { cell.needsDisplay = true }
+        }
+        table.needsDisplay = true
+        table.headerView?.needsDisplay = true
+    }
+
+    private func updateRowColor(_ row: NSTableRowView, index: Int) {
+        row.backgroundColor = preferences.alternatingRows && !index.isMultiple(of: 2)
+            ? LighTxtTheme.gutterBackground : LighTxtTheme.editorBackground
+    }
+
+    func tableView(_ tableView: NSTableView, didAdd rowView: NSTableRowView, forRow row: Int) {
+        updateRowColor(rowView, index: row)
+    }
+
+    @objc private func preferencesChanged() {
+        let old = preferences
+        preferences = LighTxtSettings.shared.tables
+        if preferences.alternatingRows != old.alternatingRows { refreshTheme() }
+        table.rowHeight = preferences.density.rowHeight(standard: 24)
+        if old.columnWidth != preferences.columnWidth || old.autoSizeColumns != preferences.autoSizeColumns {
+            for item in table.tableColumns {
+                guard let number = Int(item.identifier.rawValue) else { continue }
+                item.width = suggestedWidth(number, title: item.title)
+            }
+        }
+        if old.distinguishEmptyValues != preferences.distinguishEmptyValues { table.reloadData() }
+    }
+
+    private func suggestedWidth(_ number: Int, title: String) -> CGFloat {
+        if number == 0 && current.parent.kind == .array { return 86 }
+        return preferences.initialWidth(defaultWidth: 180, title: title, font: .systemFont(ofSize: 13)) {
+            guard let page else { return [] }
+            return page.rows.indices.prefix(24).compactMap { row in
+                guard case let .value(_, text, _) = cell(at: row, column: number) else { return nil }
+                return text
+            }
+        }
     }
 
     private func load() {
@@ -187,7 +237,7 @@ final class JSONArrayTablePanel: NSPanel, NSTableViewDataSource, NSTableViewDele
             let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(String(number)))
             column.title = title
             column.headerToolTip = title
-            column.width = number == 0 && isArray ? 86 : 180
+            column.width = suggestedWidth(number, title: title)
             table.addTableColumn(column)
         }
         table.reloadData()
@@ -221,7 +271,7 @@ final class JSONArrayTablePanel: NSPanel, NSTableViewDataSource, NSTableViewDele
             ?? JSONLinkLabel(labelWithString: "")
         label.identifier = reuse
         label.lineBreakMode = .byTruncatingTail
-        label.textColor = .secondaryLabelColor
+        label.textColor = LighTxtTheme.secondaryText
         var links: [JSONWebLink] = []
         switch cell {
         case .missing: label.stringValue = "— missing"
@@ -229,8 +279,14 @@ final class JSONArrayTablePanel: NSPanel, NSTableViewDataSource, NSTableViewDele
         case .duplicate: label.stringValue = "— duplicate key"
         case let .value(node, text, webLinks):
             let expandable = column != 0 && node.kind.isContainer
-            label.stringValue = expandable ? "› " + text : text
-            label.textColor = expandable ? .linkColor : .labelColor
+            if preferences.distinguishEmptyValues && column != 0 && node.kind == .null {
+                label.stringValue = "∅ null"
+            } else if preferences.distinguishEmptyValues && column != 0 && node.kind == .string && text == "\"\"" {
+                label.stringValue = "\"\" · Empty"
+            } else {
+                label.stringValue = expandable ? "› " + text : text
+                label.textColor = expandable ? .linkColor : LighTxtTheme.primaryText
+            }
             links = webLinks
         }
         label.toolTip = label.stringValue

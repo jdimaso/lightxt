@@ -119,6 +119,7 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     weak var editorDelegate: VirtualTextEditorDelegate? {
         didSet {
             if oldValue !== editorDelegate {
+                headerDetectionCompleted = false
                 resetViewQuery()
                 reloadDocument()
             }
@@ -179,6 +180,7 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     private var firstRowIsHeader = false
     private var delimiter: DelimitedTextDelimiter = .comma
     private var headerDetectionCompleted = false
+    private var preferences = LighTxtSettings.shared.tables
     private var columnCount = 0
     private var cachedRecords: [Int64: CSVParsedRecord] = [:]
     private var cacheOrder: [Int64] = []
@@ -237,6 +239,10 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         configureAnalysis()
         configureLayout()
         applyAppearance()
+        NotificationCenter.default.addObserver(self, selector: #selector(preferencesChanged),
+            name: .lighTxtTablesDidChange, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(refreshTheme),
+            name: .lighTxtThemeDidChange, object: nil)
     }
 
     override func layout() {
@@ -754,6 +760,7 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             headerCheckbox.state = firstRowIsHeader ? .on : .off
             return
         }
+        headerDetectionCompleted = true
         firstRowIsHeader = enabled
         headerCheckbox.state = enabled ? .on : .off
         configureColumnsFromAvailableRecords()
@@ -784,9 +791,33 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
+        refreshTheme()
+    }
+
+    @objc private func refreshTheme() {
         applyAppearance()
-        tableView.reloadData()
-        publishPosition()
+        tableView.refreshPalette()
+    }
+
+    var firstVisibleRow: Int? { tableView.firstVisibleRow }
+    func restoreVisibleRow(_ row: Int) { tableView.restoreVisibleRow(row) }
+
+    @objc private func preferencesChanged() {
+        let old = preferences
+        preferences = LighTxtSettings.shared.tables
+        // Header interpretation is a default for new documents. A UI preference
+        // change must not reinterpret row zero in an open, editable document.
+        if old.columnWidth != preferences.columnWidth || old.autoSizeColumns != preferences.autoSizeColumns {
+            let sample = availableSample()
+            for item in tableView.tableColumns {
+                guard let column = dataColumn(for: item) else { continue }
+                item.width = suggestedWidth(column, sample: sample)
+            }
+        }
+        tableView.applyPreferences(preferences)
+        if old.distinguishEmptyValues != preferences.distinguishEmptyValues, !isEditingRegistered {
+            reloadVisibleEditableCells()
+        }
     }
 
     private func configureControls() {
@@ -844,12 +875,11 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     private func configureTable() {
         tableView.delegate = self
         tableView.dataSource = self
-        tableView.usesAlternatingRowBackgroundColors = true
+        tableView.applyPreferences(preferences)
         tableView.allowsMultipleSelection = true
         tableView.allowsColumnReordering = true
         tableView.allowsColumnResizing = true
         tableView.columnAutoresizingStyle = .noColumnAutoresizing
-        tableView.rowHeight = 28
         tableView.intercellSpacing = NSSize(width: 1, height: 1)
         tableView.gridStyleMask = [.solidVerticalGridLineMask, .solidHorizontalGridLineMask]
         let headerView = LighTxtCSVHeaderView()
@@ -1057,7 +1087,7 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         statusLabel.textColor = LighTxtTheme.resolved(LighTxtTheme.secondaryText, for: appearance)
         scrollView.backgroundColor = background
         tableView.backgroundColor = background
-        tableView.gridColor = LighTxtTheme.resolved(LighTxtTheme.separator, for: appearance)
+        tableView.gridColor = LighTxtTheme.separator
         applyColumnHeaderAppearance()
     }
 
@@ -1185,10 +1215,14 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             storeCached(parsed, for: Int64(record))
         }
         if !headerDetectionCompleted, let first = sample.first {
-            firstRowIsHeader = CSVHeaderDetector.isLikelyHeader(
-                first: first,
-                second: sample.count > 1 ? sample[1] : nil
-            )
+            switch preferences.headerMode {
+            case .always: firstRowIsHeader = true
+            case .never: firstRowIsHeader = false
+            case .automatic:
+                firstRowIsHeader = CSVHeaderDetector.isLikelyHeader(
+                    first: first, second: sample.count > 1 ? sample[1] : nil
+                )
+            }
             headerDetectionCompleted = true
             headerCheckbox.state = firstRowIsHeader ? .on : .off
         }
@@ -1236,7 +1270,7 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         }
     }
 
-    private func configureColumnsFromAvailableRecords() {
+    private func availableSample() -> [CSVParsedRecord] {
         var sample: [CSVParsedRecord] = []
         sample.reserveCapacity(Self.sampledRowsForColumns)
         if let firstParsedRecord { sample.append(firstParsedRecord) }
@@ -1244,7 +1278,11 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             .filter { $0 != 0 }
             .prefix(max(0, Self.sampledRowsForColumns - sample.count))
             .compactMap { self.cachedRecords[$0] })
-        configureColumns(sample: sample)
+        return sample
+    }
+
+    private func configureColumnsFromAvailableRecords() {
+        configureColumns(sample: availableSample())
     }
 
     private func configureColumns<S: Sequence>(sample: S) where S.Element == CSVParsedRecord {
@@ -1325,8 +1363,14 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     }
 
     private func suggestedWidth(_ column: Int, sample: [CSVParsedRecord]) -> CGFloat {
-        let longest = sample.compactMap { $0.fields[safe: column]?.value.count }.max() ?? 8
-        return min(360, max(110, CGFloat(min(longest, 42) * 7 + 26)))
+        func adaptiveWidth() -> CGFloat {
+            let longest = sample.compactMap { $0.fields[safe: column]?.value.prefix(42).count }.max() ?? 8
+            return min(360, max(110, CGFloat(longest * 7 + 26)))
+        }
+        return preferences.initialWidth(defaultWidth: adaptiveWidth(),
+            title: columnTitle(column, header: firstParsedRecord), font: .systemFont(ofSize: 13)) {
+            sample.prefix(24).compactMap { $0.fields[safe: column]?.value }
+        }
     }
 
     private func removeDataColumns() {
@@ -1382,7 +1426,7 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             let cell = reusableLabel(identifier: "csv-row-number")
             cell.stringValue = (record + 1).formatted()
             cell.alignment = .right
-            cell.textColor = LighTxtTheme.resolved(LighTxtTheme.secondaryText, for: effectiveAppearance)
+            cell.textColor = LighTxtTheme.secondaryText
             return cell
         }
 
@@ -1390,6 +1434,7 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             return nil
         }
         let cell = reusableEditableField(identifier: "csv-value")
+        cell.textColor = LighTxtTheme.primaryText
         cell.displayedRow = Int64(row)
         cell.record = record
         cell.column = column
@@ -1419,7 +1464,13 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
                     && !isTableOperationInFlight
                 if field.wasTruncated {
                     cell.toolTip = "Value shortened in the table. Choose Inspect Value to read a longer preview, or Source to edit."
+                } else if preferences.distinguishEmptyValues && field.value.isEmpty {
+                    cell.placeholderString = "Empty"
+                    cell.toolTip = "Empty field"
                 }
+            } else if preferences.distinguishEmptyValues {
+                cell.placeholderString = "Missing"
+                cell.toolTip = "This record has no field in this column."
             }
         } else {
             cell.placeholderString = "Loading…"
@@ -1712,14 +1763,10 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             }
         }
         guard !rows.isEmpty else { return }
-        var columns = IndexSet()
-        for column in tableView.tableColumns.indices
-        where dataColumn(forTableColumnIndex: column) != nil
-            && tableView.rect(ofColumn: column).intersects(tableView.visibleRect) {
-                columns.insert(column)
-        }
-        guard !columns.isEmpty else { return }
-        tableView.reloadData(forRowIndexes: rows, columnIndexes: columns)
+        // AppKit can retain offscreen column views for an onscreen row. Leaving
+        // those out strands their "Loading…" placeholder on horizontal scroll.
+        guard tableView.numberOfColumns > 1 else { return }
+        tableView.reloadData(forRowIndexes: rows, columnIndexes: IndexSet(integersIn: 1..<tableView.numberOfColumns))
     }
 
     func controlTextDidEndEditing(_ notification: Notification) {
@@ -3965,10 +4012,11 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         guard visible.location != NSNotFound,
               visible.length > 0,
               tableView.tableColumns.count > 1 else { return }
+        let frozen = tableView.frozenColumn?.index
         let dataColumns = IndexSet(
             tableView.tableColumns.indices.filter {
                 dataColumn(forTableColumnIndex: $0) != nil
-                    && tableView.rect(ofColumn: $0).intersects(tableView.visibleRect)
+                    && ($0 == frozen || tableView.rect(ofColumn: $0).intersects(tableView.visibleRect))
             }
         )
         guard !dataColumns.isEmpty else { return }
@@ -4315,6 +4363,7 @@ final class CSVTableView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     }
 
     private func restorePendingScrollIfPossible() {
+        tableView.applyPendingRow(complete: latestProgress?.isComplete == true)
         guard let pendingScrollTarget else { return }
         let visibleRow = displayedRowMap == nil
             ? pendingScrollTarget.record - (firstRowIsHeader ? 1 : 0)
@@ -4346,7 +4395,8 @@ private enum CSVCellSearchHighlight: Equatable {
 }
 
 @MainActor
-private final class CSVEditableTextField: NSTextField {
+private final class CSVEditableTextField: NSTextField, FrozenTableCell {
+    var frozenBackground: NSColor? { didSet { needsDisplay = true } }
     var displayedRow: Int64 = 0
     var record: Int64 = 0
     var column = 0
@@ -4360,6 +4410,7 @@ private final class CSVEditableTextField: NSTextField {
     }
 
     override func draw(_ dirtyRect: NSRect) {
+        drawFrozenBackground()
         if searchHighlight != .none {
             let source = searchHighlight == .focused
                 ? LighTxtTheme.selection
@@ -5336,12 +5387,33 @@ final class LighTxtCSVHeaderView: NSTableHeaderView, NSSearchFieldDelegate {
 
     override var allowsVibrancy: Bool { false }
 
+    private var frozenColumn: (index: Int, frame: NSRect)? {
+        (tableView as? CSVRangeTableView)?.frozenColumn
+    }
+
+    override func headerRect(ofColumn column: Int) -> NSRect {
+        var result = super.headerRect(ofColumn: column)
+        if column <= 1, let frozen = frozenColumn, frozen.index == column { result.origin.x = frozen.frame.minX }
+        return result
+    }
+
+    override func column(at point: NSPoint) -> Int {
+        tableView?.column(at: point) ?? super.column(at: point)
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         guard let tableView,
               let cell = tableView.tableColumns.compactMap({
                   $0.headerCell as? LighTxtCSVHeaderCell
               }).first else { return }
+        let pinned = frozenColumn
+        if let frozen = pinned {
+            let frame = headerRect(ofColumn: frozen.index)
+            LighTxtTheme.editorBackground.setFill()
+            frame.fill()
+            tableView.tableColumns[frozen.index].headerCell.draw(withFrame: frame, in: self)
+        }
 
         // NSTableHeaderCell's stock bezel draws an internal horizontal rule
         // for its native one-line header. In our 54pt, two-row header that
@@ -5377,6 +5449,7 @@ final class LighTxtCSVHeaderView: NSTableHeaderView, NSSearchFieldDelegate {
         for index in tableView.tableColumns.indices {
             let column = headerRect(ofColumn: index)
             let x = column.maxX - 0.5
+            if let frozen = pinned, index != frozen.index, x < frozen.frame.maxX { continue }
             guard x >= dirtyRect.minX - 1, x <= dirtyRect.maxX + 1 else { continue }
             NSBezierPath.strokeLine(
                 from: NSPoint(x: x, y: band.minY),
@@ -5400,6 +5473,9 @@ final class LighTxtCSVHeaderView: NSTableHeaderView, NSSearchFieldDelegate {
            let sortedCell = tableView.tableColumns[sortedIndex].headerCell
                 as? LighTxtCSVHeaderCell {
             let columnFrame = headerRect(ofColumn: sortedIndex)
+            if let frozen = frozenColumn, sortedIndex != frozen.index, columnFrame.minX < frozen.frame.maxX {
+                return
+            }
             let titleFrame = sortedCell.titleRect(in: columnFrame, controlView: self)
             sortedCell.drawSortIndicator(
                 withFrame: titleFrame,
@@ -5428,6 +5504,7 @@ final class LighTxtCSVHeaderView: NSTableHeaderView, NSSearchFieldDelegate {
             MainActor.assumeIsolated {
                 self?.synchronizeVisibleFilterButtons()
                 self?.repositionInlineField()
+                if self?.frozenColumn != nil { self?.needsDisplay = true }
             }
         }
     }
@@ -5548,12 +5625,14 @@ final class LighTxtCSVHeaderView: NSTableHeaderView, NSSearchFieldDelegate {
             ? visibleRect
             : NSRect(x: bounds.minX, y: bounds.minY, width: max(1_000, bounds.width), height: max(54, bounds.height))
         let visible = viewport.insetBy(dx: -30, dy: 0)
+        let frozen = frozenColumn
         var retained = Set<Int>()
         for (index, tableColumn) in tableView.tableColumns.enumerated() {
             guard let column = Self.dataColumn(from: tableColumn),
                   let cell = tableColumn.headerCell as? LighTxtCSVHeaderCell else { continue }
             let columnFrame = headerRect(ofColumn: index)
             guard columnFrame.intersects(visible) else { continue }
+            if let frozen, index != frozen.index, columnFrame.minX < frozen.frame.maxX { continue }
             retained.insert(column)
             let containsButton: LighTxtCSVContainsButton
             if let existing = containsButtons[column] {

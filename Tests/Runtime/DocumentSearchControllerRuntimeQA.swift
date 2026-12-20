@@ -54,9 +54,12 @@ struct DocumentSearchControllerRuntimeQA {
         )
 
         try checkNavigation()
+        try checkHighlighting(directory: directory)
+        try checkPreferences()
         print(
             "Document search controller QA passed: bounded search stops after the first 100 "
-                + "matches and exhaustive search reports the exact 250-match total"
+                + "matches, exhaustive search reports the exact 250-match total, navigation "
+                + "respects wrapping, history is opt-in and highlights stay local on a 24 GiB file."
         )
     }
 
@@ -70,6 +73,7 @@ struct DocumentSearchControllerRuntimeQA {
             backwards: Bool = false,
             regex: Bool = true,
             continuing: Bool = false,
+            wrap: Bool = true,
             options: SearchOptions = .init()
         ) throws -> Range<Int64>? {
             var outcome: Result<SearchMatch?, Error>?
@@ -79,6 +83,7 @@ struct DocumentSearchControllerRuntimeQA {
                 from: start,
                 backwards: backwards,
                 skippingEmptyMatchAtOrigin: continuing,
+                wrapAround: wrap,
                 options: options
             ) { outcome = $0 }
             try wait(until: { outcome != nil }, failure: "find-one completion was not delivered")
@@ -89,6 +94,11 @@ struct DocumentSearchControllerRuntimeQA {
         for regex in [false, true] {
             let wrapped = try find("needle", from: 3, regex: regex)
             try expect(wrapped == 0..<6, "wrapped search missed a match spanning the caret")
+            let forward = try find("needle", from: 3, regex: regex, wrap: false)
+            let backward = try find("needle", from: 3, backwards: true, regex: regex, wrap: false)
+            let ordinary = try find("needle", from: 0, regex: regex, wrap: false)
+            try expect(forward == nil && backward == nil, "non-wrapping search crossed an endpoint")
+            try expect(ordinary == 0..<6, "non-wrapping search missed an in-bounds match")
         }
 
         try table.replace(byteRange: 0..<6, with: Data("😀a".utf8))
@@ -100,6 +110,9 @@ struct DocumentSearchControllerRuntimeQA {
             let match = try find(empty, from: from, backwards: backwards, continuing: true)
             try expect(match == expected..<expected, "zero-width search failed from byte \(from)")
         }
+        let pastEnd = try find(empty, from: 5, continuing: true, wrap: false)
+        let pastStart = try find(empty, from: 0, backwards: true, continuing: true, wrap: false)
+        try expect(pastEnd == nil && pastStart == nil, "zero-width regex wrapped despite preference")
 
         let source = String(repeating: "€", count: 1_400_000) + "XY"
         try table.replace(byteRange: 0..<5, with: Data(source.utf8))
@@ -111,6 +124,71 @@ struct DocumentSearchControllerRuntimeQA {
         )
         let last = try find("Y", from: table.byteCount, backwards: true, options: options)
         try expect(last == (table.byteCount - 1)..<table.byteCount, "reverse regex split a UTF-8 scalar")
+    }
+
+    private static func checkHighlighting(directory: URL) throws {
+        let url = directory.appendingPathComponent("highlights.txt")
+        let base: Int64 = 24 << 30
+        try Data().write(to: url)
+        let file = try FileHandle(forWritingTo: url)
+        // Sparse file. Only a small suffix is physically materialized.
+        try file.seek(toOffset: UInt64(base))
+        try file.write(contentsOf: Data(" Needle needle needleX ".utf8))
+        try file.write(contentsOf: Data(String(repeating: "x ", count: 6_000).utf8))
+        try file.close()
+        let table = try FileBackedPieceTable(opening: url)
+        defer { table.close() }
+        let controller = DocumentSearchController { table }
+        var stale = false
+        controller.findVisible(pattern: .literal("unused"), in: 0..<5, options: .init()) { _ in stale = true }
+        var results: [Range<Int64>]?
+        controller.findVisible(
+            pattern: .literal("needle"), in: (base + 3)..<(base + 22),
+            options: .init(caseSensitive: false, matchesWholeWords: true)
+        ) { results = $0 }
+        try wait(until: { results != nil }, failure: "Highlight search read beyond its visible region")
+        try expect(!stale, "A superseded highlight request was published")
+        try expect(results == [(base + 1)..<(base + 7), (base + 8)..<(base + 14)], "Incorrect visible word highlights")
+        results = nil
+        controller.findVisible(
+            pattern: .regularExpression("n[e]{2}dle"), in: (base + 3)..<(base + 10),
+            options: .init(caseSensitive: false)
+        ) { results = $0 }
+        try wait(until: { results != nil }, failure: "Visible regex highlights were not delivered")
+        try expect(results?.count == 2, "Regex edge context dropped a visible match")
+        results = nil
+        controller.findVisible(pattern: .literal("x"), in: base..<table.byteCount, options: .init()) { results = $0 }
+        try wait(until: { results != nil }, failure: "Dense highlights were not delivered")
+        try expect(results?.count == 4_096, "Dense temporary highlight storage was not bounded")
+    }
+
+    private static func checkPreferences() throws {
+        let name = "LighTxt.search.qa.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: name) else { throw QAError.failed("No isolated preferences") }
+        defer { defaults.removePersistentDomain(forName: name) }
+        var preferences = SearchPreferences()
+        let previous = SearchPreferences.Options(regularExpression: true, caseSensitive: true, wholeWords: true)
+        preferences.remember(previous, in: defaults)
+        SearchHistory.record("private", preferences: preferences, in: defaults)
+        try expect(preferences.initialOptions(in: defaults) == .init(), "Saved options without consent")
+        try expect(SearchHistory.entries(in: defaults).isEmpty, "Saved history without consent")
+        preferences.rememberHistory = true
+        preferences.rememberOptions = true
+        preferences.remember(previous, in: defaults)
+        let active = preferences.initialOptions(in: defaults)
+        try expect(active.regularExpression && active.caseSensitive && !active.wholeWords, "Regex allowed whole words")
+        for index in 0..<12 {
+            SearchHistory.record("item \(index)", preferences: preferences, in: defaults)
+        }
+        SearchHistory.record("item 8", preferences: preferences, in: defaults)
+        SearchHistory.record(String(repeating: "é", count: 513), preferences: preferences, in: defaults)
+        let history = SearchHistory.entries(in: defaults)
+        try expect(history.count == 8 && Set(history).count == 8 && history.first == "item 8", "Recents limits failed")
+        let disabled = SearchPreferences(caseSensitive: true)
+        disabled.applyChanges(from: preferences, in: defaults)
+        try expect(SearchHistory.entries(in: defaults).isEmpty, "Disabling history did not clear it")
+        try expect(!preferences.initialOptions(in: defaults).regularExpression, "Remembered stale options")
+        try expect(disabled.initialOptions(in: defaults).caseSensitive, "Case default was ignored")
     }
 
     private static func findAll(

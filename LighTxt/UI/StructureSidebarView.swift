@@ -230,6 +230,9 @@ final class StructureSidebarView: NSView, NSOutlineViewDataSource, NSOutlineView
         configure()
         applyPresentation()
         NotificationCenter.default.addObserver(
+            self, selector: #selector(applyResolvedAppearance), name: .lighTxtThemeDidChange, object: nil
+        )
+        NotificationCenter.default.addObserver(
             self,
             selector: #selector(receiveReadingFontSize(_:)),
             name: Self.readingFontDidChange,
@@ -266,6 +269,36 @@ final class StructureSidebarView: NSView, NSOutlineViewDataSource, NSOutlineView
     }
 
     // MARK: - Streaming tree API
+
+    /// Anchor to a source location, independent of index generations and the
+    /// number of rows expanded above it. In JSON Lines the root child ordinal
+    /// identifies the enclosing record even when the top row is nested.
+    var firstVisibleTreePosition: (byte: Int64, rootChildIndex: Int)? {
+        guard !scrollView.isHidden else { return nil }
+        let visible = outline.rows(in: outline.visibleRect)
+        guard visible.length > 0, visible.location < outline.numberOfRows,
+              let top = outline.item(atRow: visible.location) as? StructureSidebarNode,
+              top.role == .content else { return nil }
+        var item = top
+        while outline.level(forItem: item) > 1,
+              let parent = outline.parent(forItem: item) as? StructureSidebarNode {
+            item = parent
+        }
+        let child = outline.childIndex(forItem: item)
+        guard child != NSNotFound, child >= 0 else { return nil }
+        return (top.range.lowerBound, child)
+    }
+
+    func restoreTreePosition(at node: StructureSidebarNode, expand: Bool) {
+        let row = outline.row(forItem: node)
+        guard row >= 0 else { return }
+        if expand { outline.expandItem(node) }
+        let clip = scrollView.contentView
+        var rect = clip.bounds
+        rect.origin.y = outline.rect(ofRow: row).minY
+        clip.scroll(to: clip.constrainBoundsRect(rect).origin)
+        scrollView.reflectScrolledClipView(clip)
+    }
 
     func applyTreeSnapshot(
         _ nodes: [StructureSidebarNode],
@@ -821,7 +854,7 @@ final class StructureSidebarView: NSView, NSOutlineViewDataSource, NSOutlineView
         applyResolvedAppearance()
     }
 
-    private func applyResolvedAppearance() {
+    @objc private func applyResolvedAppearance() {
         let appearance = effectiveAppearance
         let primary = LighTxtTheme.resolved(LighTxtTheme.primaryText, for: appearance)
         let secondary = LighTxtTheme.resolved(LighTxtTheme.secondaryText, for: appearance)
@@ -844,7 +877,12 @@ final class StructureSidebarView: NSView, NSOutlineViewDataSource, NSOutlineView
         loadingDetail.textColor = secondary
         loadingBytes.textColor = accent
         loadingIndicator.applyResolvedAppearance()
-        refreshRowPresentation()
+        // Recolor only materialized rows. Theme changes cannot change row geometry.
+        let visible = outline.rows(in: outline.visibleRect)
+        if visible.location != NSNotFound && visible.length > 0 {
+            outline.reloadData(forRowIndexes: IndexSet(integersIn: visible.location..<NSMaxRange(visible)),
+                               columnIndexes: IndexSet(integer: 0))
+        }
     }
 
     /// The nodes and their order are unchanged when the reader is resized, zoomed or recolored.
